@@ -1,0 +1,2414 @@
+diff --git a/include/chunk_generator.h b/include/chunk_generator.h
+index 5eeef89..138e00a 100644
+--- a/include/chunk_generator.h
++++ b/include/chunk_generator.h
+@@ -22,6 +22,7 @@ void generate_chunk_data(int x, int z, uint8_t dimension);
+ void request_chunk_generation(int x, int z, uint8_t dimension);
+ CachedChunkData* get_cached_chunk(int x, int z, uint8_t dimension);
+ int get_cached_chunk_copy(int x, int z, uint8_t dimension, uint16_t out_sections[20][4096], uint8_t out_biomes[20]);
++int get_cached_chunk_copy_meta(int x, int z, uint8_t dimension, uint16_t out_sections[20][4096], uint8_t out_biomes[20], uint8_t out_uniform[20]);
+ void invalidate_cached_chunk(int x, int z, uint8_t dimension);
+ 
+ // Parallel chunk generation using thread pool
+diff --git a/include/globals.h b/include/globals.h
+index 4ff0d5e..5e78997 100644
+--- a/include/globals.h
++++ b/include/globals.h
+@@ -401,6 +401,8 @@ typedef struct {
+   // Monotonic enqueue order across high + low queues.
+   uint64_t next_send_sequence;
+   uint32_t connection_generation;
++  uint8_t active_dim;
++  uint32_t dim_epoch;
+   // Reusable z_stream for compressed packet decompression
+   z_stream inflate_stream;
+   uint8_t inflate_initialized;
+@@ -730,4 +732,9 @@ extern int verbose_mode;
+ extern char whitelist_names[MAX_WHITELIST_ENTRIES][WHITELIST_NAME_LEN];
+ extern int whitelist_count;
+ 
++// Performance stats & dirty-save tracking (V831 tuning)
++extern volatile int world_save_dirty;
++void forceWriteWorldToDisk(void);
++void getServerPerfStats(float *tps_1s, float *tps_5s, float *mspt_avg, float *mspt_max);
++
+ #endif
+diff --git a/include/packets.h b/include/packets.h
+index bd8c12c..36dc673 100644
+--- a/include/packets.h
++++ b/include/packets.h
+@@ -14,6 +14,7 @@ int cs_setPlayerPosition (int client_fd, double *x, double *y, double *z, uint8_
+ int cs_setPlayerRotation (int client_fd, float *yaw, float *pitch, uint8_t *on_ground);
+ int cs_setPlayerMovementFlags (int client_fd, uint8_t *on_ground);
+ int cs_setHeldItem (int client_fd);
++int cs_setCreativeModeSlot (int client_fd, int length);
+ int cs_swingArm (int client_fd);
+ int cs_clickContainer (int client_fd);
+ int cs_closeContainer (int client_fd);
+@@ -82,6 +83,7 @@ int sc_setExperience (int client_fd, uint16_t xp_total, uint16_t xp_level, float
+ int sc_setHealth (int client_fd, uint8_t health, uint8_t food, uint16_t saturation);
+ int sc_respawn (int client_fd, uint8_t dimension);
+ int sc_systemChat (int client_fd, char* message, uint16_t len);
++int sc_tabList (int client_fd, const char *header, uint16_t hlen, const char *footer, uint16_t flen);
+ int sc_entityEvent (int client_fd, int entity_id, uint8_t status);
+ int sc_soundEntity (int client_fd, int sound_id, int category, int entity_id, float volume, float pitch);
+ int sc_soundEffect (int client_fd, int sound_id, int category, double x, double y, double z, float volume, float pitch);
+diff --git a/include/procedures.h b/include/procedures.h
+index a041ab5..4633faf 100644
+--- a/include/procedures.h
++++ b/include/procedures.h
+@@ -73,7 +73,7 @@ uint8_t isDoorBlock (uint16_t block);
+ uint8_t isTrapdoorBlock (uint16_t block);
+ uint8_t isDoorItem (uint16_t item);
+ uint16_t getDoorItemFromBlock (uint16_t block);
+-uint8_t getDoorBlockFromItem (uint16_t item);
++uint16_t getDoorBlockFromItem (uint16_t item);
+ uint8_t isDoorOpen (short x, uint8_t y, short z, uint8_t dimension);
+ uint16_t getDoorStateId (uint16_t block, uint8_t is_upper, uint8_t open, uint8_t direction, uint8_t hinge);
+ void sendDoorUpdate (int client_fd, short x, int16_t y, short z, uint16_t block, uint8_t is_upper, uint8_t open, uint8_t direction, uint8_t hinge);
+diff --git a/include/tools.h b/include/tools.h
+index 68cd14b..ebb5dc5 100644
+--- a/include/tools.h
++++ b/include/tools.h
+@@ -24,6 +24,10 @@ void init_packet_sender_workers (void);
+ void shutdown_packet_sender_workers (void);
+ void ensure_packet_sender_worker (int idx);
+ void clear_client_send_queue (int client_fd);
++void clear_client_chunk_queue (int client_fd);
++void client_begin_dimension (int client_fd, uint8_t dim);
++uint32_t get_client_dim_epoch (int client_fd, uint8_t *out_dim);
++void set_chunk_packet_epoch_guard (uint8_t active, uint8_t dim, uint32_t epoch);
+ size_t get_client_send_queue_bytes (int client_fd);
+ void set_queue_limits(size_t send_limit, size_t chunk_limit);
+ void drain_client_queues(void);
+diff --git a/src/chunk_generator.c b/src/chunk_generator.c
+index 253e343..298e58a 100644
+--- a/src/chunk_generator.c
++++ b/src/chunk_generator.c
+@@ -23,6 +23,8 @@ typedef struct {
+ } ChunkCoord;
+ 
+ static CachedChunkData* chunk_cache = NULL;
++static int *cache_hash_table = NULL;
++static int cache_hash_mask = 0;
+ static pthread_mutex_t cache_mutex = PTHREAD_MUTEX_INITIALIZER;
+ static uint32_t global_access_counter = 0;
+ static int cache_size = 0;
+@@ -63,15 +65,75 @@ static void init_chunk_locks(void) {
+   }
+ }
+ 
+-// Find cache slot for chunk (must be called with cache_mutex held)
+-static CachedChunkData* get_cache_locked(int x, int z, uint8_t dimension) {
+-  // Check if already cached or in progress
++// Hash index helpers (must be called with cache_mutex held)
++// Stores slot+1 in cache_hash_table (0 = empty, -1 = tombstone).
++static void cache_hash_rebuild_locked(void) {
++  if (!cache_hash_table || cache_hash_mask <= 0) return;
++  memset(cache_hash_table, 0, (size_t)(cache_hash_mask + 1) * sizeof(int));
+   for (int i = 0; i < cache_size; i++) {
+-    if (chunk_cache[i].x == x && chunk_cache[i].z == z && chunk_cache[i].dimension == dimension &&
+-        (chunk_cache[i].valid || chunk_cache[i].generating)) {
+-      chunk_cache[i].access_count = ++global_access_counter;
+-      return &chunk_cache[i];
++    if (!chunk_cache[i].valid && !chunk_cache[i].generating) continue;
++    uint32_t h = chunk_hash(chunk_cache[i].x, chunk_cache[i].z, chunk_cache[i].dimension) & (uint32_t)cache_hash_mask;
++    while (cache_hash_table[h] > 0) h = (h + 1) & (uint32_t)cache_hash_mask;
++    cache_hash_table[h] = i + 1;
++  }
++}
++
++static void cache_hash_remove_locked(int slot, int x, int z, uint8_t dimension) {
++  if (!cache_hash_table || cache_hash_mask <= 0) return;
++  uint32_t h = chunk_hash(x, z, dimension) & (uint32_t)cache_hash_mask;
++  for (int probe = 0; probe <= cache_hash_mask; probe++) {
++    int v = cache_hash_table[h];
++    if (v == 0) return;
++    if (v == slot + 1) {
++      cache_hash_table[h] = -1;
++      return;
+     }
++    h = (h + 1) & (uint32_t)cache_hash_mask;
++  }
++}
++
++static void cache_hash_insert_locked(int slot, int x, int z, uint8_t dimension) {
++  if (!cache_hash_table || cache_hash_mask <= 0) return;
++  uint32_t h = chunk_hash(x, z, dimension) & (uint32_t)cache_hash_mask;
++  int first_tomb = -1;
++  for (int probe = 0; probe <= cache_hash_mask; probe++) {
++    int v = cache_hash_table[h];
++    if (v == 0) {
++      cache_hash_table[first_tomb >= 0 ? (uint32_t)first_tomb : h] = slot + 1;
++      return;
++    }
++    if (v == -1 && first_tomb < 0) first_tomb = (int)h;
++    else if (v == slot + 1) return;
++    h = (h + 1) & (uint32_t)cache_hash_mask;
++  }
++  cache_hash_rebuild_locked();
++}
++
++static int cache_hash_find_locked(int x, int z, uint8_t dimension) {
++  if (!cache_hash_table || cache_hash_mask <= 0) return -1;
++  uint32_t h = chunk_hash(x, z, dimension) & (uint32_t)cache_hash_mask;
++  for (int probe = 0; probe <= cache_hash_mask; probe++) {
++    int v = cache_hash_table[h];
++    if (v == 0) return -1;
++    if (v > 0) {
++      int idx = v - 1;
++      if (chunk_cache[idx].x == x && chunk_cache[idx].z == z && chunk_cache[idx].dimension == dimension &&
++          (chunk_cache[idx].valid || chunk_cache[idx].generating)) {
++        return idx;
++      }
++    }
++    h = (h + 1) & (uint32_t)cache_hash_mask;
++  }
++  return -1;
++}
++
++// Find cache slot for chunk (must be called with cache_mutex held)
++static CachedChunkData* get_cache_locked(int x, int z, uint8_t dimension) {
++  // Check if already cached or in progress (O(1) hash lookup)
++  int existing = cache_hash_find_locked(x, z, dimension);
++  if (existing >= 0) {
++    chunk_cache[existing].access_count = ++global_access_counter;
++    return &chunk_cache[existing];
+   }
+ 
+   // Find empty slot using LRU strategy
+@@ -83,6 +145,7 @@ static CachedChunkData* get_cache_locked(int x, int z, uint8_t dimension) {
+       chunk_cache[i].z = z;
+       chunk_cache[i].dimension = dimension;
+       chunk_cache[i].access_count = ++global_access_counter;
++      cache_hash_insert_locked(i, x, z, dimension);
+       return &chunk_cache[i];
+     }
+     if (chunk_cache[i].generating) continue;
+@@ -97,23 +160,23 @@ static CachedChunkData* get_cache_locked(int x, int z, uint8_t dimension) {
+   if (lru_slot == -1) return NULL;
+ 
+   // Overwrite LRU slot
++  cache_hash_remove_locked(lru_slot, chunk_cache[lru_slot].x, chunk_cache[lru_slot].z, chunk_cache[lru_slot].dimension);
+   chunk_cache[lru_slot].x = x;
+   chunk_cache[lru_slot].z = z;
+   chunk_cache[lru_slot].dimension = dimension;
+   chunk_cache[lru_slot].access_count = ++global_access_counter;
+   chunk_cache[lru_slot].valid = 0;  // Mark invalid until generation completes
+   chunk_cache[lru_slot].generating = 0;
++  cache_hash_insert_locked(lru_slot, x, z, dimension);
+   return &chunk_cache[lru_slot];
+ }
+ 
+ // Check whether a chunk is already cached or being generated (cache_mutex held)
+ static int is_chunk_cached_or_generating_locked(int x, int z, uint8_t dimension) {
+-  for (int i = 0; i < cache_size; i++) {
+-    if (chunk_cache[i].x == x && chunk_cache[i].z == z && chunk_cache[i].dimension == dimension &&
+-        (chunk_cache[i].valid || chunk_cache[i].generating)) {
+-      chunk_cache[i].access_count = ++global_access_counter;
+-      return 1;
+-    }
++  int idx = cache_hash_find_locked(x, z, dimension);
++  if (idx >= 0) {
++    chunk_cache[idx].access_count = ++global_access_counter;
++    return 1;
+   }
+   return 0;
+ }
+@@ -273,63 +336,65 @@ void request_chunk_generation(int x, int z, uint8_t dimension) {
+ CachedChunkData* get_cached_chunk(int x, int z, uint8_t dimension) {
+   pthread_mutex_lock(&cache_mutex);
+ 
+-  for (int i = 0; i < cache_size; i++) {
+-    if (chunk_cache[i].valid && !chunk_cache[i].generating &&
+-        chunk_cache[i].x == x && chunk_cache[i].z == z && chunk_cache[i].dimension == dimension) {
+-      chunk_cache[i].access_count = ++global_access_counter;
+-      pthread_mutex_unlock(&cache_mutex);
+-      return &chunk_cache[i];
+-    }
++  int idx = cache_hash_find_locked(x, z, dimension);
++  if (idx >= 0 && chunk_cache[idx].valid && !chunk_cache[idx].generating) {
++    chunk_cache[idx].access_count = ++global_access_counter;
++    pthread_mutex_unlock(&cache_mutex);
++    return &chunk_cache[idx];
+   }
+ 
+   pthread_mutex_unlock(&cache_mutex);
+   return NULL;
+ }
+ 
+-int get_cached_chunk_copy(int x, int z, uint8_t dimension, uint16_t out_sections[20][4096], uint8_t out_biomes[20]) {
++int get_cached_chunk_copy_meta(int x, int z, uint8_t dimension, uint16_t out_sections[20][4096], uint8_t out_biomes[20], uint8_t out_uniform[20]) {
+   if (out_sections == NULL || out_biomes == NULL) return 0;
+ 
+   pthread_mutex_lock(&cache_mutex);
+ 
+-  for (int i = 0; i < cache_size; i++) {
+-    if (chunk_cache[i].valid && !chunk_cache[i].generating &&
+-        chunk_cache[i].x == x && chunk_cache[i].z == z && chunk_cache[i].dimension == dimension) {
+-      chunk_cache[i].access_count = ++global_access_counter;
+-      for (int s = 0; s < 20; s++) {
+-        if (chunk_cache[i].sections[s] != NULL) {
+-          memcpy(out_sections[s], chunk_cache[i].sections[s], 4096 * sizeof(uint16_t));
++  int idx = cache_hash_find_locked(x, z, dimension);
++  if (idx >= 0 && chunk_cache[idx].valid && !chunk_cache[idx].generating) {
++    chunk_cache[idx].access_count = ++global_access_counter;
++    for (int s = 0; s < 20; s++) {
++      if (chunk_cache[idx].sections[s] != NULL) {
++        if (out_uniform) out_uniform[s] = 0;
++        memcpy(out_sections[s], chunk_cache[idx].sections[s], 4096 * sizeof(uint16_t));
++      } else {
++        if (out_uniform) out_uniform[s] = 1;
++        uint16_t block = chunk_cache[idx].uniform_blocks[s];
++        if (block == 0) {
++          memset(out_sections[s], 0, 4096 * sizeof(uint16_t));
+         } else {
+-          uint16_t block = chunk_cache[i].uniform_blocks[s];
+-          if (block == 0) {
+-            memset(out_sections[s], 0, 4096 * sizeof(uint16_t));
+-          } else {
+-            uint16_t *dest = out_sections[s];
+-            for (int j = 0; j < 4096; j++) {
+-              dest[j] = block;
+-            }
++          uint16_t *dest = out_sections[s];
++          for (int j = 0; j < 4096; j++) {
++            dest[j] = block;
+           }
+         }
+       }
+-      memcpy(out_biomes, chunk_cache[i].biomes, sizeof(chunk_cache[i].biomes));
+-      pthread_mutex_unlock(&cache_mutex);
+-      return 1;
+     }
++    memcpy(out_biomes, chunk_cache[idx].biomes, sizeof(chunk_cache[idx].biomes));
++    pthread_mutex_unlock(&cache_mutex);
++    return 1;
+   }
+ 
+   pthread_mutex_unlock(&cache_mutex);
+   return 0;
+ }
+ 
++int get_cached_chunk_copy(int x, int z, uint8_t dimension, uint16_t out_sections[20][4096], uint8_t out_biomes[20]) {
++  return get_cached_chunk_copy_meta(x, z, dimension, out_sections, out_biomes, NULL);
++}
++
+ 
+ // Invalidate cached chunk (called when block changes are made)
+ void invalidate_cached_chunk(int x, int z, uint8_t dimension) {
+   pthread_mutex_lock(&cache_mutex);
+ 
+-  for (int i = 0; i < cache_size; i++) {
+-    if (chunk_cache[i].valid &&
+-        chunk_cache[i].x == x && chunk_cache[i].z == z && chunk_cache[i].dimension == dimension) {
+-      chunk_cache[i].valid = 0;  // Mark as invalid, will regenerate on next access
+-      break;
++  int idx = cache_hash_find_locked(x, z, dimension);
++  if (idx >= 0 && chunk_cache[idx].valid) {
++    chunk_cache[idx].valid = 0;  // Mark as invalid, will regenerate on next access
++    if (!chunk_cache[idx].generating) {
++      cache_hash_remove_locked(idx, x, z, dimension);
+     }
+   }
+ 
+@@ -383,6 +448,10 @@ void init_chunk_generator() {
+   }
+   // Initialize cache entries
+   memset(chunk_cache, 0, cache_size * sizeof(CachedChunkData));
++  int hsz = 64;
++  while (hsz < cache_size * 4) hsz <<= 1;
++  cache_hash_table = (int *)calloc((size_t)hsz, sizeof(int));
++  cache_hash_mask = cache_hash_table ? (hsz - 1) : 0;
+ 
+   // Initialize per-chunk locks for parallel generation
+   init_chunk_locks();
+@@ -446,6 +515,11 @@ void shutdown_chunk_generator() {
+     free(chunk_cache);
+     chunk_cache = NULL;
+   }
++  if (cache_hash_table) {
++    free(cache_hash_table);
++    cache_hash_table = NULL;
++    cache_hash_mask = 0;
++  }
+   terminal_ui_log("Chunk generator threads stopped");
+ }
+ 
+diff --git a/src/main.c b/src/main.c
+index f50b181..2e18bbc 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -51,6 +51,7 @@
+ #include "registries.h"
+ #include "procedures.h"
+ #include "serialize.h"
++#include "v831_features.h"
+ #include "chunk_generator.h"
+ #include "config.h"
+ #include "mojang.h"
+@@ -88,6 +89,37 @@ static void server_idle_backoff(void) {
+   #endif
+ }
+ 
++#define PERF_RING_SIZE 100
++static int64_t perf_tick_dur_us[PERF_RING_SIZE];
++static int64_t perf_tick_gap_us[PERF_RING_SIZE];
++static int perf_ring_idx = 0;
++static int perf_ring_count = 0;
++
++void getServerPerfStats(float *tps_1s, float *tps_5s, float *mspt_avg, float *mspt_max) {
++  int n5 = perf_ring_count;
++  int n1 = n5 < 20 ? n5 : 20;
++  int64_t sum_dur = 0, max_dur = 0, sum_gap5 = 0, sum_gap1 = 0;
++  for (int i = 0; i < n5; i++) {
++    int idx = (perf_ring_idx - 1 - i + PERF_RING_SIZE) % PERF_RING_SIZE;
++    int64_t d = perf_tick_dur_us[idx];
++    int64_t g = perf_tick_gap_us[idx];
++    sum_dur += d;
++    if (d > max_dur) max_dur = d;
++    sum_gap5 += g;
++    if (i < n1) sum_gap1 += g;
++  }
++  if (tps_1s) {
++    float t = (n1 > 0 && sum_gap1 > 0) ? ((float)n1 * 1000000.0f / (float)sum_gap1) : 20.0f;
++    *tps_1s = t > 20.0f ? 20.0f : t;
++  }
++  if (tps_5s) {
++    float t = (n5 > 0 && sum_gap5 > 0) ? ((float)n5 * 1000000.0f / (float)sum_gap5) : 20.0f;
++    *tps_5s = t > 20.0f ? 20.0f : t;
++  }
++  if (mspt_avg) *mspt_avg = n5 > 0 ? ((float)sum_dur / (float)n5 / 1000.0f) : 0.0f;
++  if (mspt_max) *mspt_max = (float)max_dur / 1000.0f;
++}
++
+ static void server_idle_wait(int server_fd, int *clients, int64_t last_tick_time) {
+   #if defined(ESP_PLATFORM)
+     (void)server_fd; (void)clients; (void)last_tick_time;
+@@ -259,13 +291,15 @@ static int streamChunksForPlayer(PlayerData *player) {
+     }
+   }
+ 
++  size_t send_lim = config.send_queue_limit > 0 ? (size_t)config.send_queue_limit : (1024 * 1024);
++  size_t chunk_lim = config.chunk_queue_limit > 0 ? (size_t)config.chunk_queue_limit : (512 * 1024);
+   size_t chunk_backlog = get_client_send_queue_bytes(player->client_fd);
+-  if (chunk_backlog > (1024 * 1024)) {
++  if (chunk_backlog > send_lim) {
+     // Let queued chunk packets drain first.
+     return 1;
+   }
+ 
+-  int chunks_per_cycle = chunk_backlog > (512 * 1024) ? 4 : 10;
++  int chunks_per_cycle = chunk_backlog > chunk_lim ? 1 : 3;
+   int chunk_attempt_budget = chunks_per_cycle * 2;
+   int64_t now_us = get_program_time();
+ 
+@@ -422,7 +456,7 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
+           recv_count = 0;
+           return;
+         }
+-        sc_setCompression(client_fd, 256);
++        sc_setCompression(client_fd, config.compression_threshold);
+         if (sc_loginSuccess(client_fd, uuid, name)) break;
+       } else if (state == STATE_CONFIGURATION) {
+         if (cs_clientInformation(client_fd)) break;
+@@ -818,6 +852,10 @@ void handlePacket (int client_fd, int length, int packet_id, int state) {
+     case 0x34:
+       if (state == STATE_PLAY) cs_setHeldItem(client_fd);
+       break;
++
++    case 0x37:
++      if (state == STATE_PLAY) cs_setCreativeModeSlot(client_fd, length);
++      break;
+ 	
+     case 0x3C:
+       if (state == STATE_PLAY) cs_swingArm(client_fd);
+@@ -1025,6 +1063,7 @@ int main (int argc, char **argv) {
+ 
+   // Start the disk/flash serializer (if applicable)
+   if (initSerializer()) exit(EXIT_FAILURE);
++  features_init();
+   rebuildBlockChangeIndexes();
+   terminal_ui_log("Loaded block changes: %d", block_changes_count);
+ 
+@@ -1050,6 +1089,8 @@ int main (int argc, char **argv) {
+     client_states[i].queued_bytes = 0;
+     client_states[i].queued_chunk_bytes = 0;
+     client_states[i].connection_generation = 1;
++    client_states[i].active_dim = 0;
++    client_states[i].dim_epoch = 1;
+     memset(&client_states[i].inflate_stream, 0, sizeof(z_stream));
+     client_states[i].inflate_initialized = 0;
+     client_states[i].compressed_buf = NULL;
+@@ -1188,6 +1229,7 @@ int main (int argc, char **argv) {
+     } while (searched < MAX_PLAYERS && clients[client_index] == -1);
+     if (searched == MAX_PLAYERS && clients[client_index] == -1) {
+       server_idle_wait(server_fd, clients, last_tick_time);
++      last_tick_time = get_program_time();
+       continue;
+     }
+ 
+@@ -1198,7 +1240,13 @@ int main (int argc, char **argv) {
+       // Running multiple ticks back-to-back without processing packets causes
+       // noticeable input lag (up to 250ms) — far worse than the simulation
+       // running slightly behind real-time.
++      int64_t _tick_t0 = get_program_time();
+       handleServerTick(TIME_BETWEEN_TICKS);
++      int64_t _tick_dur = get_program_time() - _tick_t0;
++      perf_tick_dur_us[perf_ring_idx] = _tick_dur;
++      perf_tick_gap_us[perf_ring_idx] = time_since_last_tick;
++      perf_ring_idx = (perf_ring_idx + 1) % PERF_RING_SIZE;
++      if (perf_ring_count < PERF_RING_SIZE) perf_ring_count++;
+       terminal_ui_record_tick(time_since_last_tick);
+       // Periodically drain old packets to free memory
+       drain_client_queues();
+@@ -1455,7 +1503,7 @@ int main (int argc, char **argv) {
+   #ifdef SYNC_WORLD_TO_DISK
+   terminal_ui_log("Saving world data...");
+   terminal_ui_render();
+-  writePlayerDataToDisk();
++  forceWriteWorldToDisk();
+   #endif
+ 
+   // Free player appearance data
+diff --git a/src/packets.c b/src/packets.c
+index 99b0e1b..c84e343 100644
+--- a/src/packets.c
++++ b/src/packets.c
+@@ -13,6 +13,8 @@
+     #include <ws2tcpip.h>
+   #else
+     #include <arpa/inet.h>
++    #include <sys/stat.h>
++    #include <sys/statvfs.h>
+   #endif
+   #include <unistd.h>
+ #endif
+@@ -25,6 +27,7 @@
+ #include "crafting.h"
+ #include "procedures.h"
+ #include "packets.h"
++#include "v831_features.h"
+ #include "chunk_generator.h"
+ #include "special_block.h"
+ #include "creative_mode.h"
+@@ -405,6 +408,12 @@ int cs_loginStart (int client_fd, uint8_t *uuid, char *name) {
+   for (int i = 0; i < 16; i ++) printf("%x", uuid[i]);
+   printf("\n\n");
+ 
++  if (features_is_banned(name)) {
++    terminal_ui_log("Rejected banned player '%s'", name);
++    sendLoginDisconnect(client_fd, "You are banned from this server.");
++    return 2;
++  }
++
+   if (config.whitelist_enabled) {
+     int allowed = 0;
+     for (int i = 0; i < whitelist_count; i++) {
+@@ -550,6 +559,7 @@ int sc_finishConfiguration (int client_fd) {
+ 
+ // S->C Login (play)
+ int sc_loginPlay (int client_fd, uint8_t dimension) {
++  client_begin_dimension(client_fd, dimension);
+ 
+   startPacket(client_fd, 0x2B);
+   // entity id
+@@ -608,7 +618,10 @@ int sc_declareCommands (int client_fd) {
+   static const char *cmds[] = {
+     "msg", "creative", "noclip", "gamemode", "difficulty", "give", "kill",
+     "heal", "feed", "gamerule", "help", "portal", "biome", "tp", "spawn",
+-    "time", "timeset", "findbiome", "findstructure", "weather", "list", "seed"
++    "time", "timeset", "findbiome", "findstructure", "weather", "list", "seed",
++    "tps", "stats", "storage", "save", "fill",
++    "setblock", "clone", "summon", "clear", "sethome", "home",
++    "effect", "kick", "ban", "unban", "dragon"
+   };
+   int n = (int)(sizeof(cmds) / sizeof(cmds[0]));
+ 
+@@ -799,12 +812,19 @@ full:
+ 
+ // S->C Chunk Data and Update Light
+ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z, uint8_t dimension) {
++  uint8_t active_dim = 0;
++  uint32_t start_dim_epoch = get_client_dim_epoch(client_fd, &active_dim);
++  if (start_dim_epoch == 0 || active_dim != dimension) {
++    return 1;
++  }
++
+   chunk_debug_record_stream_request(client_fd, _x, _z);
+ 
+   // Backpressure: if low-priority chunk backlog is already large, delay chunk packets
+   // so gameplay packets (block updates, interactions) stay responsive.
++  size_t send_lim = config.send_queue_limit > 0 ? (size_t)config.send_queue_limit : (1024 * 1024);
+   size_t chunk_queue_bytes = get_client_send_queue_bytes(client_fd);
+-  if (chunk_queue_bytes > (1024 * 1024)) {
++  if (chunk_queue_bytes > send_lim) {
+     chunk_debug_record_backpressure_skip(client_fd, chunk_queue_bytes);
+     request_chunk_generation(_x, _z, dimension);
+     return 1;
+@@ -816,6 +836,8 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z, uint8_t dimension
+   static THREAD_LOCAL size_t data_buf_capacity = 0;
+   static THREAD_LOCAL uint16_t (*cached_sections)[4096] = NULL;
+   static THREAD_LOCAL uint8_t *cached_biomes = NULL;
++  uint8_t cached_uniform[20];
++  memset(cached_uniform, 0, sizeof(cached_uniform));
+   int data_offset = 0;
+ 
+   if (cached_sections == NULL) {
+@@ -862,13 +884,13 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z, uint8_t dimension
+   int light_bits       = total_sections + 2;  // +2 for border sections
+ 
+   // Try to get cached chunk data
+-  if (!get_cached_chunk_copy(_x, _z, dimension, cached_sections, cached_biomes)) {
++  if (!get_cached_chunk_copy_meta(_x, _z, dimension, cached_sections, cached_biomes, cached_uniform)) {
+     // Generate synchronously — worldgen is fast enough (~1.7ms/chunk) that
+     // the old async queue + tiny cache caused a livelock where chunks were
+     // evicted before the streamer could send them.
+     generate_chunk_data(_x, _z, dimension);
+     // Should be cached now; if not, give up.
+-    if (!get_cached_chunk_copy(_x, _z, dimension, cached_sections, cached_biomes)) {
++    if (!get_cached_chunk_copy_meta(_x, _z, dimension, cached_sections, cached_biomes, cached_uniform)) {
+       return 1;
+     }
+   }
+@@ -903,14 +925,23 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z, uint8_t dimension
+     data_buf[data_offset++] = 0;
+   }
+ 
++  // Track block entities (chests, end portals) while encoding sections in one pass
++  int chest_count = 0;
++  int chest_wx[64], chest_wy[64], chest_wz[64];
++  int end_portal_count = 0;
++  int end_portal_wx[64], end_portal_wy[64], end_portal_wz[64];
++
+   // A helper to encode a single section into the data buffer
+-  // (captures data_offset and data_buf by scope)
+-  #define ENCODE_SECTION(section_data, biome) do { \
++  // (captures data_offset, data_buf, and block-entity arrays by scope)
++  #define ENCODE_SECTION(section_data, biome, known_uniform, sec_idx) do { \
+     uint16_t* _sd = (section_data); \
+     uint8_t _biome = (biome); \
+     uint16_t _first = _sd[0]; \
+-    uint8_t _uniform = 1; \
+-    for (int _j = 1; _j < 4096; _j++) { if (_sd[_j] != _first) { _uniform = 0; break; } } \
++    uint8_t _uniform = (known_uniform); \
++    if (!_uniform) { \
++      _uniform = 1; \
++      for (int _j = 1; _j < 4096; _j++) { if (_sd[_j] != _first) { _uniform = 0; break; } } \
++    } \
+     if (_uniform && !(_first & 0x8000)) { \
+       uint16_t _bc = (_first == 0) ? 0 : 4096; \
+       data_buf[data_offset++] = _bc >> 8; \
+@@ -922,26 +953,48 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z, uint8_t dimension
+         data_buf[data_offset++] = (val & SEGMENT_BITS) | CONTINUE_BIT; \
+         val >>= 7; \
+       } \
++      if (_first == B_chest || (HAVE_B_END_PORTAL && _first == B_end_portal)) { \
++        int _sy = (sec_idx) * 16; \
++        for (int _j = 0; _j < 4096; _j++) { \
++          int _addr = (_j & ~7) | (7 - (_j & 7)); \
++          int _wx = x + (_addr & 15), _wz = z + ((_addr >> 4) & 15), _wy = _sy + (_addr >> 8); \
++          if (_first == B_chest && chest_count < 64) { chest_wx[chest_count] = _wx; chest_wz[chest_count] = _wz; chest_wy[chest_count] = _wy; chest_count++; } \
++          else if (HAVE_B_END_PORTAL && _first == B_end_portal && end_portal_count < 64) { end_portal_wx[end_portal_count] = _wx; end_portal_wz[end_portal_count] = _wz; end_portal_wy[end_portal_count] = _wy; end_portal_count++; } \
++        } \
++      } \
+     } else { \
+       uint16_t _pal[320]; \
+       uint16_t _palidx[sizeof(B_to_I) / sizeof(B_to_I[0])]; \
+       int _psize = 0; \
++      uint16_t _bc = 0; \
++      int _sy = (sec_idx) * 16; \
+       memset(_palidx, 0xFF, sizeof(_palidx)); \
+       for (int _j = 0; _j < 4096; _j++) { \
+         uint16_t _b = _sd[_j]; \
++        uint16_t _bt = (_b & 0x8000) ? (_b & 0x1FF) : _b; \
++        if (_bt) _bc++; \
++        if (_bt == B_chest && chest_count < 64) { \
++          int _addr = (_j & ~7) | (7 - (_j & 7)); \
++          chest_wx[chest_count] = x + (_addr & 15); \
++          chest_wz[chest_count] = z + ((_addr >> 4) & 15); \
++          chest_wy[chest_count] = _sy + (_addr >> 8); \
++          chest_count++; \
++        } else if (HAVE_B_END_PORTAL && _bt == B_end_portal && end_portal_count < 64) { \
++          int _addr = (_j & ~7) | (7 - (_j & 7)); \
++          end_portal_wx[end_portal_count] = x + (_addr & 15); \
++          end_portal_wz[end_portal_count] = z + ((_addr >> 4) & 15); \
++          end_portal_wy[end_portal_count] = _sy + (_addr >> 8); \
++          end_portal_count++; \
++        } \
+         if (_b & 0x8000) { \
+           int _found = 0; \
+           for (int _k = 0; _k < _psize; _k++) { if (_pal[_k] == _b) { _found = 1; break; } } \
+-          if (!_found) _pal[_psize++] = _b; \
++          if (!_found && _psize < 320) _pal[_psize++] = _b; \
+         } else { \
+-          if (_b < (sizeof(_palidx) / sizeof(_palidx[0])) && _palidx[_b] == 0xFFFF) { _palidx[_b] = _psize; _pal[_psize++] = _b; } \
++          if (_b < (sizeof(_palidx) / sizeof(_palidx[0])) && _palidx[_b] == 0xFFFF && _psize < 320) { _palidx[_b] = _psize; _pal[_psize++] = _b; } \
+         } \
+       } \
+-      uint16_t _bc = 0; \
+-      for (int _j = 0; _j < 4096; _j++) { \
+-        uint16_t _b = _sd[_j]; \
+-        if ((_b & 0x8000) ? (_b & 0x1FF) : _b) _bc++; \
+-      } \
++      ENSURE_SPACE(32); \
+       data_buf[data_offset++] = _bc >> 8; \
+       data_buf[data_offset++] = _bc & 0xFF; \
+       data_buf[data_offset++] = 8; \
+@@ -1015,9 +1068,10 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z, uint8_t dimension
+         if (_b & 0x8000) { \
+           int _idx; \
+           for (_idx = 0; _idx < _psize; _idx++) { if (_pal[_idx] == _b) break; } \
+-          data_buf[data_offset++] = (uint8_t)_idx; \
++          data_buf[data_offset++] = (uint8_t)(_idx < _psize ? _idx : 0); \
+         } else { \
+-          data_buf[data_offset++] = _palidx[_b]; \
++          uint16_t _pi = (_b < (sizeof(_palidx) / sizeof(_palidx[0]))) ? _palidx[_b] : 0; \
++          data_buf[data_offset++] = (uint8_t)(_pi != 0xFFFF ? _pi : 0); \
+         } \
+       } \
+     } \
+@@ -1031,40 +1085,7 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z, uint8_t dimension
+       fprintf(stderr, "ERROR: Chunk data buffer overflow at terrain sections\n");
+       return 1;
+     }
+-    ENCODE_SECTION(cached_sections[i], cached_biomes[i]);
+-  }
+-
+-  // Scan terrain sections for blocks that need block entities in the chunk data
+-  // packet to render correctly. Chests are invisible without one, and End portal
+-  // blocks need one for the animated portal surface renderer.
+-  int chest_count = 0;
+-  int chest_wx[64], chest_wy[64], chest_wz[64];
+-  int end_portal_count = 0;
+-  int end_portal_wx[64], end_portal_wy[64], end_portal_wz[64];
+-  for (int _s = 0; _s < terrain_sections; _s++) {
+-    int section_y = (dimension == DIMENSION_NETHER) ? _s * 16 : _s * 16;
+-    for (int _j = 0; _j < 4096; _j++) {
+-      uint16_t raw = cached_sections[_s][_j];
+-      uint16_t block_type = (raw & 0x8000) ? (raw & 0x1FF) : raw;
+-      if (block_type != B_chest && (!HAVE_B_END_PORTAL || block_type != B_end_portal)) continue;
+-
+-      int addr = (_j & ~7) | (7 - (_j & 7));
+-      int wx = x + (addr & 15);
+-      int wz = z + ((addr >> 4) & 15);
+-      int wy = section_y + (addr >> 8);
+-
+-      if (block_type == B_chest && chest_count < 64) {
+-        chest_wx[chest_count] = wx;
+-        chest_wz[chest_count] = wz;
+-        chest_wy[chest_count] = wy;
+-        chest_count++;
+-      } else if (HAVE_B_END_PORTAL && block_type == B_end_portal && end_portal_count < 64) {
+-        end_portal_wx[end_portal_count] = wx;
+-        end_portal_wz[end_portal_count] = wz;
+-        end_portal_wy[end_portal_count] = wy;
+-        end_portal_count++;
+-      }
+-    }
++    ENCODE_SECTION(cached_sections[i], cached_biomes[i], cached_uniform[i], i);
+   }
+ 
+   int chunk_data_size = data_offset;
+@@ -1090,6 +1111,18 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z, uint8_t dimension
+         uint8_t found = 0;
+         for (int s = terrain_sections - 1; s >= 0 && found != 7; s--) {
+           uint16_t *sec = cached_sections[s];
++          if (cached_uniform[s]) {
++            uint16_t raw = sec[0];
++            uint16_t b = (raw & 0x8000) ? (raw & 0x1FF) : raw;
++            if (b == B_air) continue;
++            uint16_t val = (uint16_t)((s * 16 + 15) - min_y + 1);
++            if (!(found & 1)) { hm_world[col_idx] = val; found |= 1; }
++            uint8_t is_fluid = (b >= B_water && b < B_water + 8) || (b >= B_lava && b < B_lava + 4);
++            uint8_t is_solid_blocking = !isPassableBlock(b) && b != B_cactus;
++            if (!(found & 2) && (is_fluid || is_solid_blocking)) { hm_motion[col_idx] = val; found |= 2; }
++            if (!(found & 4) && (is_fluid || (is_solid_blocking && !isLeafBlock(b)))) { hm_noleaves[col_idx] = val; found |= 4; }
++            continue;
++          }
+           for (int dy = 15; dy >= 0 && found != 7; dy--) {
+             unsigned address = (unsigned)(lx + (lz << 4) + (dy << 8));
+             unsigned pidx = (address & ~7u) | (7u - (address & 7u));
+@@ -1222,13 +1255,23 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z, uint8_t dimension
+     writeVarInt(client_fd, 0);
+   }
+ 
+-  if (endPacket(client_fd) != 0) {
+-    // Queue full or client state changed; retry this chunk later.
++  set_chunk_packet_epoch_guard(1, dimension, start_dim_epoch);
++  int end_res = endPacket(client_fd);
++  set_chunk_packet_epoch_guard(0, 0, 0);
++  if (end_res != 0) {
++    // Queue full, client state changed, or dimension changed mid-build; retry later.
+     chunk_debug_record_enqueue_result(client_fd, _x, _z, 0);
+     return 1;
+   }
+   chunk_debug_record_enqueue_result(client_fd, _x, _z, 1);
+ 
++  {
++    uint8_t cur_dim = 0;
++    if (get_client_dim_epoch(client_fd, &cur_dim) != start_dim_epoch || cur_dim != dimension) {
++      return 1;
++    }
++  }
++
+   // Sending block updates for special blocks and torches.
+   // Doors, trapdoors, stairs, chests, and furnaces need explicit state IDs
+   // from the unified special block table, so we send precise per-block updates here.
+@@ -3262,6 +3305,11 @@ int sc_setHealth (int client_fd, uint8_t health, uint8_t food, uint16_t saturati
+ 
+ // S->C Respawn
+ int sc_respawn (int client_fd, uint8_t dimension) {
++  // Atomically update active dimension, bump dim_epoch, and flush queued chunks
++  // from the previous dimension so a 16-section Nether/End chunk can never trail
++  // a 24-section Overworld respawn (or vice versa), even if chunk_streamer_worker
++  // was encoding a chunk concurrently.
++  client_begin_dimension(client_fd, dimension);
+ 
+   startPacket(client_fd, 0x4B);
+ 
+@@ -3318,6 +3366,8 @@ int cs_clientStatus (int client_fd) {
+ 
+ // S->C System Chat
+ int sc_systemChat (int client_fd, char* message, uint16_t len) {
++  // Never cut a multi-byte UTF-8 sequence in half (e.g. § = 0xC2 0xA7).
++  while (len > 0 && ((uint8_t)message[len - 1] & 0xC0) == 0xC0) len--;
+ 
+   startPacket(client_fd, 0x72);
+ 
+@@ -3334,6 +3384,24 @@ int sc_systemChat (int client_fd, char* message, uint16_t len) {
+   return 0;
+ }
+ 
++// S->C Set Tab List Header And Footer (0x73 in protocol 772 / 1.21.8)
++int sc_tabList (int client_fd, const char *header, uint16_t hlen, const char *footer, uint16_t flen) {
++  startPacket(client_fd, 0x73);
++
++  // Header NBT string component
++  writeByte(client_fd, 8);
++  writeUint16(client_fd, hlen);
++  send_all(client_fd, header, hlen);
++
++  // Footer NBT string component
++  writeByte(client_fd, 8);
++  writeUint16(client_fd, flen);
++  send_all(client_fd, footer, flen);
++
++  endPacket(client_fd);
++  return 0;
++}
++
+ // C->S Chat Message
+ // Flag to differentiate Chat Message (0x08) from Chat Command (0x09) packets.
+ // When set, cs_chat skips readStringN (data already in recv_buffer with ! prefix)
+@@ -3433,7 +3501,7 @@ int cs_chat (int client_fd) {
+   if (!strncmp((char *)recv_buffer, "!creative", 9)) {
+     // Creative mode commands
+     if (!isCreativeModeEnabled()) {
+-      sc_systemChat(client_fd, "§cCreative mode is not enabled on this server", 45);
++      sc_systemChat(client_fd, "§cCreative mode is not enabled on this server", 46);
+       goto cleanup;
+     }
+ 
+@@ -3476,7 +3544,7 @@ int cs_chat (int client_fd) {
+       if (item_id > 0) {
+         handleCreativeItemClick(client_fd, item_id);
+       } else {
+-        sc_systemChat(client_fd, "§cItem not found. Use §f!creative list§c to see available items", 63);
++        sc_systemChat(client_fd, "§cItem not found. Use §f!creative list§c to see available items", 66);
+       }
+     }
+     goto cleanup;
+@@ -3890,6 +3958,108 @@ int cs_chat (int client_fd) {
+     goto cleanup;
+   }
+ 
++  // !tps / !stats - Show live TPS, MSPT, RAM, and entity counts
++  if ((!strncmp((char *)recv_buffer, "!tps", 4) && isCommandBoundary(recv_buffer, 4)) ||
++      (!strncmp((char *)recv_buffer, "!stats", 6) && isCommandBoundary(recv_buffer, 6))) {
++    float tps1 = 20.0f, tps5 = 20.0f, mspt_avg = 0.0f, mspt_max = 0.0f;
++    getServerPerfStats(&tps1, &tps5, &mspt_avg, &mspt_max);
++
++    long rss_kb = 0, mem_total_kb = 0, mem_free_kb = 0, mem_avail_kb = 0;
++    FILE *fp = fopen("/proc/self/status", "r");
++    if (fp) {
++      char line[128];
++      while (fgets(line, sizeof(line), fp)) {
++        if (sscanf(line, "VmRSS: %ld kB", &rss_kb) == 1) break;
++      }
++      fclose(fp);
++    }
++    fp = fopen("/proc/meminfo", "r");
++    if (fp) {
++      char line[128];
++      while (fgets(line, sizeof(line), fp)) {
++        sscanf(line, "MemTotal: %ld kB", &mem_total_kb);
++        sscanf(line, "MemFree: %ld kB", &mem_free_kb);
++        sscanf(line, "MemAvailable: %ld kB", &mem_avail_kb);
++      }
++      fclose(fp);
++    }
++    if (mem_avail_kb == 0) mem_avail_kb = mem_free_kb;
++
++    int online = 0, mobs = 0, items = 0, blocks = 0;
++    for (int i = 0; i < MAX_PLAYERS; i++) {
++      if (player_data[i].client_fd != -1 && !(player_data[i].flags & 0x20)) online++;
++    }
++    for (int i = 0; i < MAX_MOBS; i++) {
++      if (mob_data[i].type != 0 && (mob_data[i].data & 31) > 0) mobs++;
++    }
++    for (int i = 0; i < MAX_ITEM_ENTITIES; i++) {
++      if (item_entity_data[i].active) items++;
++    }
++    for (int i = 0; i < block_changes_count; i++) {
++      if (block_changes[i].block != BLOCK_CHANGE_EMPTY) blocks++;
++    }
++
++    const char *c1 = tps1 >= 18.0f ? "\xC2\xA7""a" : (tps1 >= 14.0f ? "\xC2\xA7""e" : "\xC2\xA7""c");
++    const char *c5 = tps5 >= 18.0f ? "\xC2\xA7""a" : (tps5 >= 14.0f ? "\xC2\xA7""e" : "\xC2\xA7""c");
++    char resp[512];
++    int len = snprintf(resp, sizeof(resp),
++      "\xC2\xA7""6[V831] \xC2\xA7""7TPS 1s/5s: %s%.1f\xC2\xA7""7/%s%.1f\xC2\xA7""7 | MSPT avg/max: \xC2\xA7""f%.2f/%.2f ms\n"
++      "\xC2\xA7""7RAM: \xC2\xA7""f%.1f MB\xC2\xA7""7 proc | \xC2\xA7""a%.1f\xC2\xA7""7/\xC2\xA7""f%.1f MB\xC2\xA7""7 free\n"
++      "\xC2\xA7""7Players: \xC2\xA7""f%d/%d\xC2\xA7""7 | Mobs: \xC2\xA7""f%d\xC2\xA7""7 | Items: \xC2\xA7""f%d\xC2\xA7""7 | Blocks: \xC2\xA7""f%d/%d",
++      c1, tps1, c5, tps5, mspt_avg, mspt_max,
++      (float)rss_kb / 1024.0f, (float)mem_avail_kb / 1024.0f, (float)mem_total_kb / 1024.0f,
++      online, config.max_players, mobs, items, blocks,
++      #ifdef INFINITE_BLOCK_CHANGES
++      block_changes_capacity
++      #else
++      MAX_BLOCK_CHANGES
++      #endif
++      );
++    sc_systemChat(client_fd, resp, (uint16_t)len);
++    goto cleanup;
++  }
++
++  // !storage - Show persistent flash (/mnt/UDISK), world.json size, and /tmp RAM disk
++  if (!strncmp((char *)recv_buffer, "!storage", 8) && isCommandBoundary(recv_buffer, 8)) {
++    struct statvfs ufs, tfs;
++    double u_tot = 0, u_free = 0, u_used = 0, t_tot = 0, t_free = 0;
++    if (statvfs("/mnt/UDISK", &ufs) == 0) {
++      u_tot = (double)ufs.f_blocks * ufs.f_frsize / (1024.0 * 1024.0);
++      u_free = (double)ufs.f_bavail * ufs.f_frsize / (1024.0 * 1024.0);
++      u_used = u_tot - u_free;
++    }
++    if (statvfs("/tmp", &tfs) == 0) {
++      t_tot = (double)tfs.f_blocks * tfs.f_frsize / (1024.0 * 1024.0);
++      t_free = (double)tfs.f_bavail * tfs.f_frsize / (1024.0 * 1024.0);
++    }
++    struct stat ws;
++    double w_kb = (stat("world.json", &ws) == 0) ? ((double)ws.st_size / 1024.0) : 0.0;
++    char resp[512];
++    int len = snprintf(resp, sizeof(resp),
++      "\xC2\xA7""6[Storage] \xC2\xA7""7UDISK: \xC2\xA7""f%.2f/%.2f MB\xC2\xA7""7 (\xC2\xA7""a%.2f MB free\xC2\xA7""7)\n"
++      "\xC2\xA7""7world.json: \xC2\xA7""f%.1f KB\xC2\xA7""7 | State: %s\n"
++      "\xC2\xA7""7/tmp RAM disk: \xC2\xA7""f%.1f/%.1f MB free",
++      u_used, u_tot, u_free, w_kb,
++      world_save_dirty ? "\xC2\xA7""edirty (queued)" : "\xC2\xA7""asaved",
++      t_free, t_tot);
++    sc_systemChat(client_fd, resp, (uint16_t)len);
++    goto cleanup;
++  }
++
++  // !save - Force immediate world save to persistent flash
++  if (!strncmp((char *)recv_buffer, "!save", 5) && isCommandBoundary(recv_buffer, 5)) {
++    int64_t t0 = get_program_time();
++    forceWriteWorldToDisk();
++    float ms = (float)(get_program_time() - t0) / 1000.0f;
++    struct stat ws;
++    double w_kb = (stat("world.json", &ws) == 0) ? ((double)ws.st_size / 1024.0) : 0.0;
++    char resp[192];
++    int len = snprintf(resp, sizeof(resp),
++      "\xC2\xA7""aSaved world.json (%.1f KB) in %.1f ms", w_kb, ms);
++    sc_systemChat(client_fd, resp, (uint16_t)len);
++    goto cleanup;
++  }
++
+   // !portal - Build a Nether portal at the player's position
+   if (!strncmp((char *)recv_buffer, "!portal", 7)) {
+     short px = player->x;
+@@ -3925,7 +4095,7 @@ int cs_chat (int client_fd) {
+         makeBlockChange(px + w + ox, py + h, pz + oz, B_nether_portal, dim);
+       }
+ 
+-    sc_systemChat(client_fd, "§aPortal built! Step into it to travel to the Nether.", 56);
++    sc_systemChat(client_fd, "§aPortal built! Step into it to travel to the Nether.", 54);
+     goto cleanup;
+   }
+ 
+@@ -3976,7 +4146,7 @@ int cs_chat (int client_fd) {
+     int ci_start = ci;
+     while (recv_buffer[ci] != ' ' && recv_buffer[ci] != '\0' && ci < 224) ci++;
+     if (ci <= ci_start) {
+-      sc_systemChat(client_fd, "§7Usage: !tp <x> <y> <z>", 26);
++      sc_systemChat(client_fd, "§7Usage: !tp <x> <y> <z>", 25);
+       goto cleanup;
+     }
+     memcpy(coord_buf, recv_buffer + ci_start, ci - ci_start);
+@@ -3988,7 +4158,7 @@ int cs_chat (int client_fd) {
+     ci_start = ci;
+     while (recv_buffer[ci] != ' ' && recv_buffer[ci] != '\0' && ci < 224) ci++;
+     if (ci <= ci_start) {
+-      sc_systemChat(client_fd, "§7Usage: !tp <x> <y> <z>", 26);
++      sc_systemChat(client_fd, "§7Usage: !tp <x> <y> <z>", 25);
+       goto cleanup;
+     }
+     memcpy(coord_buf, recv_buffer + ci_start, ci - ci_start);
+@@ -4000,7 +4170,7 @@ int cs_chat (int client_fd) {
+     ci_start = ci;
+     while (recv_buffer[ci] != ' ' && recv_buffer[ci] != '\0' && ci < 224) ci++;
+     if (ci <= ci_start) {
+-      sc_systemChat(client_fd, "§7Usage: !tp <x> <y> <z>", 26);
++      sc_systemChat(client_fd, "§7Usage: !tp <x> <y> <z>", 25);
+       goto cleanup;
+     }
+     memcpy(coord_buf, recv_buffer + ci_start, ci - ci_start);
+@@ -4036,6 +4206,387 @@ int cs_chat (int client_fd) {
+     goto cleanup;
+   }
+ 
++  // !fill <x1> <y1> <z1> <x2> <y2> <z2> <block> [keep]
++  if (!strncmp((char *)recv_buffer, "!fill", 5) && isCommandBoundary(recv_buffer, 5)) {
++    const char usage[] = "\xC2\xA7""7Usage: /fill <x1> <y1> <z1> <x2> <y2> <z2> <block> [keep]";
++    char toks[8][64];
++    int ntok = 0;
++    int ci = 5;
++    while (ci < 224 && recv_buffer[ci] != '\0' && ntok < 8) {
++      while (ci < 224 && recv_buffer[ci] == ' ') ci++;
++      if (ci >= 224 || recv_buffer[ci] == '\0') break;
++      int start = ci;
++      while (ci < 224 && recv_buffer[ci] != ' ' && recv_buffer[ci] != '\0') ci++;
++      int tlen = ci - start;
++      if (tlen > 63) tlen = 63;
++      memcpy(toks[ntok], recv_buffer + start, tlen);
++      toks[ntok][tlen] = '\0';
++      ntok++;
++    }
++    if (ntok < 7) {
++      sc_systemChat(client_fd, (char *)usage, (uint16_t)(sizeof(usage) - 1));
++      goto cleanup;
++    }
++
++    int coords[6];
++    int base_c[3] = { (int)player->x, (int)player->y, (int)player->z };
++    for (int k = 0; k < 6; k++) {
++      if (toks[k][0] == '~') {
++        coords[k] = base_c[k % 3] + (toks[k][1] != '\0' ? atoi(toks[k] + 1) : 0);
++      } else {
++        coords[k] = atoi(toks[k]);
++      }
++    }
++
++    int x1 = coords[0] < coords[3] ? coords[0] : coords[3];
++    int x2 = coords[0] < coords[3] ? coords[3] : coords[0];
++    int y1 = coords[1] < coords[4] ? coords[1] : coords[4];
++    int y2 = coords[1] < coords[4] ? coords[4] : coords[1];
++    int z1 = coords[2] < coords[5] ? coords[2] : coords[5];
++    int z2 = coords[2] < coords[5] ? coords[5] : coords[2];
++
++    int max_y = (player->dimension == DIMENSION_OVERWORLD) ? 319 : 255;
++    if (y1 < 0) y1 = 0;
++    if (y2 > max_y) y2 = max_y;
++    if (x1 < -30000 || x2 > 30000 || z1 < -30000 || z2 > 30000 || y1 > y2) {
++      const char msg[] = "\xC2\xA7""cInvalid coordinates.";
++      sc_systemChat(client_fd, (char *)msg, (uint16_t)(sizeof(msg) - 1));
++      goto cleanup;
++    }
++
++    long long vol = (long long)(x2 - x1 + 1) * (long long)(y2 - y1 + 1) * (long long)(z2 - z1 + 1);
++    if (vol > 4096) {
++      char msg[128];
++      int mlen = snprintf(msg, sizeof(msg), "\xC2\xA7""cToo many blocks (%lld). Max per /fill is 4096.", vol);
++      sc_systemChat(client_fd, msg, (uint16_t)mlen);
++      goto cleanup;
++    }
++
++    const char *bname = toks[6];
++    if (!strncmp(bname, "minecraft:", 10)) bname += 10;
++    uint16_t block_id = 0;
++    uint8_t found_block = 0;
++    if (!strcmp(bname, "air") || !strcmp(bname, "cave_air") || !strcmp(bname, "void_air")) {
++      block_id = B_air;
++      found_block = 1;
++    } else if (!strcmp(bname, "water")) {
++      block_id = B_water;
++      found_block = 1;
++    } else if (!strcmp(bname, "lava")) {
++      block_id = B_lava;
++      found_block = 1;
++    } else {
++      uint16_t item_id = findCreativeItemByName(bname);
++      if (item_id != 0) {
++        block_id = I_to_B(item_id);
++        if (block_id != 0) found_block = 1;
++      }
++    }
++    if (!found_block) {
++      char msg[128];
++      int mlen = snprintf(msg, sizeof(msg), "\xC2\xA7""cUnknown block: \xC2\xA7""f%s", bname);
++      sc_systemChat(client_fd, msg, (uint16_t)mlen);
++      goto cleanup;
++    }
++
++    int keep_only = (ntok >= 8 && !strcmp(toks[7], "keep"));
++    int placed = 0;
++    int hit_limit = 0;
++    for (int fy = y1; fy <= y2 && !hit_limit; fy++) {
++      for (int fz = z1; fz <= z2 && !hit_limit; fz++) {
++        for (int fx = x1; fx <= x2; fx++) {
++          if (keep_only && getBlockAt2((short)fx, (int16_t)fy, (short)fz, player->dimension) != B_air) continue;
++          if (makeBlockChange((short)fx, (int16_t)fy, (short)fz, block_id, player->dimension) != 0) {
++            hit_limit = 1;
++            break;
++          }
++          placed++;
++        }
++      }
++    }
++
++    char response[160];
++    int resp_len = snprintf(response, sizeof(response),
++      hit_limit ? "\xC2\xA7""eFilled \xC2\xA7""f%d\xC2\xA7""e blocks (hit block-change limit)." :
++                  "\xC2\xA7""aFilled \xC2\xA7""f%d\xC2\xA7""a blocks with \xC2\xA7""f%s\xC2\xA7""a.",
++      placed, bname);
++    sc_systemChat(client_fd, response, (uint16_t)resp_len);
++    goto cleanup;
++  }
++
++  // !setblock <x> <y> <z> <block>
++  if (!strncmp((char *)recv_buffer, "!setblock", 9) && isCommandBoundary(recv_buffer, 9)) {
++    char toks[4][64]; int ntok = 0, ci = 9;
++    while (ci < 224 && recv_buffer[ci] && ntok < 4) {
++      while (ci < 224 && recv_buffer[ci] == ' ') ci++;
++      if (ci >= 224 || !recv_buffer[ci]) break;
++      int st = ci; while (ci < 224 && recv_buffer[ci] != ' ' && recv_buffer[ci]) ci++;
++      int tl = ci - st; if (tl > 63) tl = 63;
++      memcpy(toks[ntok], recv_buffer + st, tl); toks[ntok][tl] = '\0'; ntok++;
++    }
++    if (ntok < 4) {
++      const char u[] = "\xC2\xA7""7Usage: /setblock <x> <y> <z> <block>";
++      sc_systemChat(client_fd, (char *)u, (uint16_t)(sizeof(u) - 1));
++      goto cleanup;
++    }
++    int base_c[3] = { (int)player->x, (int)player->y, (int)player->z };
++    int c[3];
++    for (int k = 0; k < 3; k++) {
++      c[k] = (toks[k][0] == '~') ? base_c[k] + (toks[k][1] ? atoi(toks[k] + 1) : 0) : atoi(toks[k]);
++    }
++    const char *bname = toks[3]; if (!strncmp(bname, "minecraft:", 10)) bname += 10;
++    uint16_t bid = 0; uint8_t ok = 0;
++    if (!strcmp(bname, "air")) { bid = B_air; ok = 1; }
++    else if (!strcmp(bname, "water")) { bid = B_water; ok = 1; }
++    else if (!strcmp(bname, "lava")) { bid = B_lava; ok = 1; }
++    else { uint16_t iid = findCreativeItemByName(bname); if (iid && (bid = I_to_B(iid)) != 0) ok = 1; }
++    if (!ok) {
++      char m[96]; int ml = snprintf(m, sizeof(m), "\xC2\xA7""cUnknown block: \xC2\xA7""f%s", bname);
++      sc_systemChat(client_fd, m, (uint16_t)ml); goto cleanup;
++    }
++    makeBlockChange((short)c[0], (int16_t)c[1], (short)c[2], bid, player->dimension);
++    char m[128]; int ml = snprintf(m, sizeof(m), "\xC2\xA7""aSet (%d, %d, %d) to \xC2\xA7""f%s", c[0], c[1], c[2], bname);
++    sc_systemChat(client_fd, m, (uint16_t)ml);
++    goto cleanup;
++  }
++
++  // !clone <x1> <y1> <z1> <x2> <y2> <z2> <dx> <dy> <dz>
++  if (!strncmp((char *)recv_buffer, "!clone", 6) && isCommandBoundary(recv_buffer, 6)) {
++    char toks[9][24]; int ntok = 0, ci = 6;
++    while (ci < 224 && recv_buffer[ci] && ntok < 9) {
++      while (ci < 224 && recv_buffer[ci] == ' ') ci++;
++      if (ci >= 224 || !recv_buffer[ci]) break;
++      int st = ci; while (ci < 224 && recv_buffer[ci] != ' ' && recv_buffer[ci]) ci++;
++      int tl = ci - st; if (tl > 23) tl = 23;
++      memcpy(toks[ntok], recv_buffer + st, tl); toks[ntok][tl] = '\0'; ntok++;
++    }
++    if (ntok < 9) {
++      const char u[] = "\xC2\xA7""7Usage: /clone <x1> <y1> <z1> <x2> <y2> <z2> <dx> <dy> <dz>";
++      sc_systemChat(client_fd, (char *)u, (uint16_t)(sizeof(u) - 1));
++      goto cleanup;
++    }
++    int base_c[3] = { (int)player->x, (int)player->y, (int)player->z };
++    int c[9];
++    for (int k = 0; k < 9; k++) c[k] = (toks[k][0] == '~') ? base_c[k % 3] + (toks[k][1] ? atoi(toks[k] + 1) : 0) : atoi(toks[k]);
++    int x1 = c[0] < c[3] ? c[0] : c[3], x2 = c[0] < c[3] ? c[3] : c[0];
++    int y1 = c[1] < c[4] ? c[1] : c[4], y2 = c[1] < c[4] ? c[4] : c[1];
++    int z1 = c[2] < c[5] ? c[2] : c[5], z2 = c[2] < c[5] ? c[5] : c[2];
++    int sx = x2 - x1 + 1, sy = y2 - y1 + 1, sz = z2 - z1 + 1;
++    long long vol = (long long)sx * sy * sz;
++    if (vol <= 0 || vol > 1024) {
++      char m[96]; int ml = snprintf(m, sizeof(m), "\xC2\xA7""cInvalid /clone volume (%lld). Max 1024.", vol);
++      sc_systemChat(client_fd, m, (uint16_t)ml); goto cleanup;
++    }
++    uint16_t *buf = (uint16_t *)malloc((size_t)vol * sizeof(uint16_t));
++    if (!buf) goto cleanup;
++    int bi = 0;
++    for (int y = 0; y < sy; y++) for (int z = 0; z < sz; z++) for (int x = 0; x < sx; x++)
++      buf[bi++] = getBlockAt2((short)(x1 + x), (int16_t)(y1 + y), (short)(z1 + z), player->dimension);
++    bi = 0;
++    for (int y = 0; y < sy; y++) for (int z = 0; z < sz; z++) for (int x = 0; x < sx; x++)
++      makeBlockChange((short)(c[6] + x), (int16_t)(c[7] + y), (short)(c[8] + z), buf[bi++], player->dimension);
++    free(buf);
++    char m[96]; int ml = snprintf(m, sizeof(m), "\xC2\xA7""aCloned \xC2\xA7""f%lld\xC2\xA7""a blocks.", vol);
++    sc_systemChat(client_fd, m, (uint16_t)ml);
++    goto cleanup;
++  }
++
++  // !sethome
++  if (!strncmp((char *)recv_buffer, "!sethome", 8) && isCommandBoundary(recv_buffer, 8)) {
++    features_set_home(player->name, (int)player->x, (int)player->y, (int)player->z, player->dimension);
++    char m[128]; int ml = snprintf(m, sizeof(m), "\xC2\xA7""aHome saved at \xC2\xA7""f%d, %d, %d\xC2\xA7""a.", (int)player->x, (int)player->y, (int)player->z);
++    sc_systemChat(client_fd, m, (uint16_t)ml);
++    goto cleanup;
++  }
++
++  // !home
++  if (!strncmp((char *)recv_buffer, "!home", 5) && isCommandBoundary(recv_buffer, 5)) {
++    int hx, hy, hz; uint8_t hd = 0;
++    if (!features_get_home(player->name, &hx, &hy, &hz, &hd)) {
++      const char m[] = "\xC2\xA7""cNo home set yet. Use /sethome first.";
++      sc_systemChat(client_fd, (char *)m, (uint16_t)(sizeof(m) - 1));
++      goto cleanup;
++    }
++    if (hd != player->dimension) {
++      player->dimension = hd;
++      sc_respawn(client_fd, hd);
++    }
++    player->x = (short)hx; player->y = (int16_t)hy; player->z = (short)hz; player->grounded_y = (int16_t)hy;
++    teleportPlayerWithAreaUpdate(client_fd, player, hx, hy, hz);
++    notePlayerNetTeleport(player, (double)hx + 0.5, (double)hy, (double)hz + 0.5);
++    char m[128]; int ml = snprintf(m, sizeof(m), "\xC2\xA7""aTeleported home (\xC2\xA7""f%d, %d, %d\xC2\xA7""a).", hx, hy, hz);
++    sc_systemChat(client_fd, m, (uint16_t)ml);
++    goto cleanup;
++  }
++
++  // !clear [player]
++  if (!strncmp((char *)recv_buffer, "!clear", 6) && isCommandBoundary(recv_buffer, 6)) {
++    for (int s = 0; s < 41; s++) {
++      player->inventory_items[s] = 0;
++      player->inventory_count[s] = 0;
++      player->inventory_damage[s] = 0;
++      player->item_uid[s] = 0;
++      sc_setContainerSlot(client_fd, 0, serverSlotToClientSlot(0, s), 0, 0);
++    }
++    broadcastPlayerEquipment(player);
++    const char m[] = "\xC2\xA7""aCleared inventory.";
++    sc_systemChat(client_fd, (char *)m, (uint16_t)(sizeof(m) - 1));
++    goto cleanup;
++  }
++
++  // !effect <clear | <effect> [seconds] [amplifier]>
++  if (!strncmp((char *)recv_buffer, "!effect", 7) && isCommandBoundary(recv_buffer, 7)) {
++    char toks[3][32]; int ntok = 0, ci = 7;
++    while (ci < 224 && recv_buffer[ci] && ntok < 3) {
++      while (ci < 224 && recv_buffer[ci] == ' ') ci++;
++      if (ci >= 224 || !recv_buffer[ci]) break;
++      int st = ci; while (ci < 224 && recv_buffer[ci] != ' ' && recv_buffer[ci]) ci++;
++      int tl = ci - st; if (tl > 31) tl = 31;
++      memcpy(toks[ntok], recv_buffer + st, tl); toks[ntok][tl] = '\0'; ntok++;
++    }
++    if (ntok < 1) {
++      const char u[] = "\xC2\xA7""7Usage: /effect <speed|haste|strength|healing|regeneration|fire_resistance|night_vision|poison|absorption|slow_falling|clear> [sec] [amp]";
++      sc_systemChat(client_fd, (char *)u, (uint16_t)(sizeof(u) - 1));
++      goto cleanup;
++    }
++    if (!strcasecmp(toks[0], "clear")) {
++      features_clear_effects(player);
++      const char m[] = "\xC2\xA7""aCleared all active effects.";
++      sc_systemChat(client_fd, (char *)m, (uint16_t)(sizeof(m) - 1));
++      goto cleanup;
++    }
++    int eid = features_effect_id_from_name(toks[0]);
++    if (eid < 0) {
++      const char m[] = "\xC2\xA7""cUnknown effect.";
++      sc_systemChat(client_fd, (char *)m, (uint16_t)(sizeof(m) - 1));
++      goto cleanup;
++    }
++    int sec = (ntok >= 2) ? atoi(toks[1]) : 60;
++    if (sec < 1) sec = 1; if (sec > 3600) sec = 3600;
++    int amp = (ntok >= 3) ? atoi(toks[2]) : 0;
++    if (amp < 0) amp = 0; if (amp > 4) amp = 4;
++    features_add_effect(player, (uint8_t)eid, (uint8_t)amp, sec * 20);
++    char m[128]; int ml = snprintf(m, sizeof(m), "\xC2\xA7""aApplied \xC2\xA7""f%s %d\xC2\xA7""a for %ds.", features_effect_name((uint8_t)eid), amp + 1, sec);
++    sc_systemChat(client_fd, m, (uint16_t)ml);
++    goto cleanup;
++  }
++
++  // !summon <mob>
++  if (!strncmp((char *)recv_buffer, "!summon", 7) && isCommandBoundary(recv_buffer, 7)) {
++    int ci = 7; while (ci < 224 && recv_buffer[ci] == ' ') ci++;
++    char mname[40]; int ml = 0;
++    while (ci < 224 && recv_buffer[ci] && recv_buffer[ci] != ' ' && ml < 39) mname[ml++] = (char)recv_buffer[ci++];
++    mname[ml] = '\0';
++    const char *nm = mname; if (!strncmp(nm, "minecraft:", 10)) nm += 10;
++    uint8_t mtype = 0, mhp = 10;
++    if (!strcasecmp(nm, "cow")) { mtype = E_COW_ID; mhp = 10; }
++    else if (!strcasecmp(nm, "pig")) { mtype = E_PIG_ID; mhp = 10; }
++    else if (!strcasecmp(nm, "sheep")) { mtype = E_SHEEP_ID; mhp = 8; }
++    else if (!strcasecmp(nm, "chicken")) { mtype = E_CHICKEN_ID; mhp = 4; }
++    else if (!strcasecmp(nm, "wolf")) { mtype = E_WOLF_ID; mhp = 8; }
++    else if (!strcasecmp(nm, "zombie")) { mtype = E_ZOMBIE; mhp = 20; }
++    else if (!strcasecmp(nm, "spider")) { mtype = E_SPIDER; mhp = 16; }
++    else if (!strcasecmp(nm, "villager")) { mtype = E_VILLAGER; mhp = 20; }
++    else if (!strcasecmp(nm, "enderman")) { mtype = E_ENDERMAN; mhp = 30; }
++    else if (!strcasecmp(nm, "blaze")) { mtype = E_BLAZE; mhp = 20; }
++    else if (!strcasecmp(nm, "ender_dragon")) {
++      features_dragon_reset();
++      features_dragon_spawn_if_needed();
++      const char m[] = "\xC2\xA7""dEnder Dragon spawned in the End!";
++      sc_systemChat(client_fd, (char *)m, (uint16_t)(sizeof(m) - 1));
++      goto cleanup;
++    }
++    if (!mtype) {
++      const char m[] = "\xC2\xA7""7Usage: /summon <cow|pig|sheep|chicken|wolf|zombie|spider|villager|enderman|blaze|ender_dragon>";
++      sc_systemChat(client_fd, (char *)m, (uint16_t)(sizeof(m) - 1));
++      goto cleanup;
++    }
++    spawnMob(mtype, player->x, (uint8_t)player->y, player->z, mhp, player->dimension, 0);
++    char m[96]; int rl = snprintf(m, sizeof(m), "\xC2\xA7""aSummoned \xC2\xA7""f%s\xC2\xA7""a.", nm);
++    sc_systemChat(client_fd, m, (uint16_t)rl);
++    goto cleanup;
++  }
++
++  // !kick <player>
++  if (!strncmp((char *)recv_buffer, "!kick", 5) && isCommandBoundary(recv_buffer, 5)) {
++    int ci = 5; while (ci < 224 && recv_buffer[ci] == ' ') ci++;
++    int st = ci; while (ci < 224 && recv_buffer[ci] && recv_buffer[ci] != ' ') ci++;
++    if (ci <= st) {
++      const char u[] = "\xC2\xA7""7Usage: /kick <player>";
++      sc_systemChat(client_fd, (char *)u, (uint16_t)(sizeof(u) - 1)); goto cleanup;
++    }
++    PlayerData *t = getPlayerByName(st, ci, recv_buffer);
++    if (!t) {
++      const char m[] = "\xC2\xA7""cPlayer not online.";
++      sc_systemChat(client_fd, (char *)m, (uint16_t)(sizeof(m) - 1)); goto cleanup;
++    }
++    const char reason[] = "Kicked by server operator.";
++    sc_disconnectPlay(t->client_fd, reason, (uint16_t)(sizeof(reason) - 1));
++    disconnectClient(&t->client_fd, 9);
++    const char m[] = "\xC2\xA7""aKicked player.";
++    sc_systemChat(client_fd, (char *)m, (uint16_t)(sizeof(m) - 1));
++    goto cleanup;
++  }
++
++  // !ban <player> / !unban <player>
++  if (!strncmp((char *)recv_buffer, "!ban", 4) && isCommandBoundary(recv_buffer, 4)) {
++    int ci = 4; while (ci < 224 && recv_buffer[ci] == ' ') ci++;
++    char nm[20]; int nl = 0;
++    while (ci < 224 && recv_buffer[ci] && recv_buffer[ci] != ' ' && nl < 19) nm[nl++] = (char)recv_buffer[ci++];
++    nm[nl] = '\0';
++    if (!nl) {
++      const char u[] = "\xC2\xA7""7Usage: /ban <player>";
++      sc_systemChat(client_fd, (char *)u, (uint16_t)(sizeof(u) - 1)); goto cleanup;
++    }
++    features_add_ban(nm);
++    PlayerData *t = getPlayerByName(ci - nl, ci, recv_buffer);
++    if (t) {
++      const char reason[] = "You have been banned from this server.";
++      sc_disconnectPlay(t->client_fd, reason, (uint16_t)(sizeof(reason) - 1));
++      disconnectClient(&t->client_fd, 10);
++    }
++    char m[96]; int rl = snprintf(m, sizeof(m), "\xC2\xA7""aBanned \xC2\xA7""f%s\xC2\xA7""a (saved to bans.txt).", nm);
++    sc_systemChat(client_fd, m, (uint16_t)rl);
++    goto cleanup;
++  }
++
++  if (!strncmp((char *)recv_buffer, "!unban", 6) && isCommandBoundary(recv_buffer, 6)) {
++    int ci = 6; while (ci < 224 && recv_buffer[ci] == ' ') ci++;
++    char nm[20]; int nl = 0;
++    while (ci < 224 && recv_buffer[ci] && recv_buffer[ci] != ' ' && nl < 19) nm[nl++] = (char)recv_buffer[ci++];
++    nm[nl] = '\0';
++    if (!nl) {
++      const char u[] = "\xC2\xA7""7Usage: /unban <player>";
++      sc_systemChat(client_fd, (char *)u, (uint16_t)(sizeof(u) - 1)); goto cleanup;
++    }
++    int ok = features_remove_ban(nm);
++    char m[96]; int rl = snprintf(m, sizeof(m), ok ? "\xC2\xA7""aUnbanned \xC2\xA7""f%s\xC2\xA7""a." : "\xC2\xA7""cPlayer not in ban list: %s", nm);
++    sc_systemChat(client_fd, m, (uint16_t)rl);
++    goto cleanup;
++  }
++
++  // !dragon [status|hit <dmg>|respawn]
++  if (!strncmp((char *)recv_buffer, "!dragon", 7) && isCommandBoundary(recv_buffer, 7)) {
++    int ci = 7; while (ci < 224 && recv_buffer[ci] == ' ') ci++;
++    if (!strncmp((char *)recv_buffer + ci, "respawn", 7)) {
++      features_dragon_reset();
++      features_dragon_spawn_if_needed();
++      const char m[] = "\xC2\xA7""dEnder Dragon reset (200 HP). Enter the End to fight!";
++      sc_systemChat(client_fd, (char *)m, (uint16_t)(sizeof(m) - 1));
++    } else if (!strncmp((char *)recv_buffer + ci, "hit", 3)) {
++      int dmg = atoi((char *)recv_buffer + ci + 3);
++      if (dmg <= 0) dmg = 10;
++      features_dragon_spawn_if_needed();
++      features_dragon_damage(player, dmg);
++      char m[96]; int rl = snprintf(m, sizeof(m), "\xC2\xA7""dDealt %d dmg to Ender Dragon (%d/200 HP).", dmg, features_dragon_hp());
++      sc_systemChat(client_fd, m, (uint16_t)rl);
++    } else {
++      char m[128]; int rl = snprintf(m, sizeof(m), "\xC2\xA7""dEnder Dragon: \xC2\xA7""f%s (%d/200 HP)", features_dragon_is_alive() ? "ALIVE" : "Not spawned / Defeated", features_dragon_hp());
++      sc_systemChat(client_fd, m, (uint16_t)rl);
++    }
++    goto cleanup;
++  }
++
+   // !spawn - Teleport to world spawn
+   if (!strncmp((char *)recv_buffer, "!spawn", 6) && isCommandBoundary(recv_buffer, 6)) {
+     short sx = 8;
+@@ -4363,7 +4914,7 @@ int cs_chat (int client_fd) {
+         sc_gameEvent(player_data[i].client_fd, 7, 0.0f);
+         sc_gameEvent(player_data[i].client_fd, 8, 0.0f);
+       }
+-      sc_systemChat(client_fd, "§aWeather set to clear.", 23);
++      sc_systemChat(client_fd, "§aWeather set to clear.", 24);
+     } else if (!strncmp(arg, "rain", 4) && (arg[4] == '\0' || arg[4] == ' ')) {
+       world_weather_clear = 0;
+       world_rain_level = 1.0f;
+@@ -4384,7 +4935,7 @@ int cs_chat (int client_fd) {
+           sc_gameEvent(player_data[i].client_fd, 8, 0.0f);
+         }
+       }
+-      sc_systemChat(client_fd, "§aWeather set to rain.", 22);
++      sc_systemChat(client_fd, "§aWeather set to rain.", 23);
+     } else if (!strncmp(arg, "thunder", 7) && (arg[7] == '\0' || arg[7] == ' ')) {
+       world_weather_clear = 0;
+       world_rain_level = 1.0f;
+@@ -4407,7 +4958,7 @@ int cs_chat (int client_fd) {
+           sc_gameEvent(player_data[i].client_fd, 8, 1.0f);
+         }
+       }
+-      sc_systemChat(client_fd, "§aWeather set to thunder.", 25);
++      sc_systemChat(client_fd, "§aWeather set to thunder.", 26);
+     } else {
+       const char usage[] = "§7Usage: !weather <clear|rain|thunder>";
+       sc_systemChat(client_fd, (char *)usage, (uint16_t)sizeof(usage) - 1);
+@@ -6403,6 +6954,77 @@ found_furnace:
+   return 1;
+ }
+ 
++// C->S Set Creative Mode Slot (0x37 in 1.21.8 / protocol 772)
++int cs_setCreativeModeSlot (int client_fd, int length) {
++  uint64_t bytes_start = total_bytes_received;
++
++  int16_t slot = readInt16(client_fd);
++  int32_t count = readVarInt(client_fd);
++  int32_t item_id = 0;
++  if (count > 0 && count != VARNUM_ERROR) {
++    item_id = readVarInt(client_fd);
++  }
++
++  // Consume any remaining data component bytes cleanly (1.21.8 untrusted slot format)
++  // so arbitrary creative items (enchanted gear, potions, shulkers, books, etc.) never
++  // desync the stream or emit length-discrepancy warnings.
++  int consumed = (int)(total_bytes_received - bytes_start);
++  if (length > consumed) {
++    discard_all(client_fd, (size_t)(length - consumed), false);
++  }
++
++  PlayerData *player;
++  if (getPlayerData(client_fd, &player)) return 1;
++  if (getConfiguredGameMode() != 1) return 0;
++
++  if (count == VARNUM_ERROR || item_id == VARNUM_ERROR) return 0;
++  if (count < 0) count = 0;
++  if (count > 64) count = 64;
++  if (item_id < 0 || item_id > 65535) return 0;
++
++  // Clicking outside the creative inventory window drops the item into the world.
++  if (slot == -1) {
++    if (count > 0 && item_id > 0) {
++      double yaw_rad = player->yaw * M_PI / 127.0;
++      double pitch_rad = player->pitch * M_PI / 254.0;
++      double speed = 0.5;
++      spawnItemEntity(player->x + 0.5, player->y + 0.5, player->z + 0.5,
++        (uint16_t)item_id, (uint8_t)count, player->dimension,
++        -sin(yaw_rad) * cos(pitch_rad) * speed,
++        -sin(pitch_rad) * speed + 0.2,
++        cos(yaw_rad) * cos(pitch_rad) * speed, 0, 0);
++    }
++    return 0;
++  }
++
++  if (slot < 0 || slot > 45) return 0;
++  uint8_t s = clientSlotToServerSlot(0, (uint8_t)slot);
++  if (s > 40) return 0;
++
++  if (count == 0 || item_id == 0) {
++    player->inventory_items[s] = 0;
++    player->inventory_count[s] = 0;
++    player->inventory_damage[s] = 0;
++    player->item_uid[s] = 0;
++  } else {
++    uint8_t max_stack = getItemStackSize((uint16_t)item_id);
++    if (max_stack == 0) max_stack = 64;
++    if (count > max_stack) count = max_stack;
++    player->inventory_items[s] = (uint16_t)item_id;
++    player->inventory_count[s] = (uint8_t)count;
++    player->inventory_damage[s] = 0;
++    player->item_uid[s] = 0;
++  }
++
++  if (s == player->hotbar || s == 40 || (s >= 36 && s <= 39)) {
++    broadcastPlayerEquipment(player);
++  }
++  if (s == player->hotbar) {
++    sc_updateEntityAttributes(client_fd, client_fd, player->inventory_items[s]);
++  }
++  return 0;
++}
++
+ int cs_playerLoaded (int client_fd) {
+ 
+   PlayerData *player;
+diff --git a/src/procedures.c b/src/procedures.c
+index cb60d2e..9ba831e 100644
+--- a/src/procedures.c
++++ b/src/procedures.c
+@@ -12,6 +12,7 @@
+ #include "tools.h"
+ #include "varnum.h"
+ #include "packets.h"
++#include "v831_features.h"
+ #include "registries.h"
+ #include "worldgen.h"
+ #include "structures.h"
+@@ -1484,6 +1485,7 @@ void disconnectClient (int *client_fd, int cause) {
+ 
+   client_count --;
+   setClientState(*client_fd, STATE_NONE);
++  features_on_player_disconnect(*client_fd);
+   handlePlayerDisconnect(*client_fd);
+   int disconnected_fd = *client_fd;
+   terminal_ui_record_client_disconnect(cause);
+@@ -2357,6 +2359,7 @@ void failBlockChange (short x, int16_t y, short z, uint16_t block) {
+   for (int i = 0; i < MAX_PLAYERS; i ++) {
+     if (player_data[i].client_fd == -1) continue;
+     if (player_data[i].flags & 0x20) continue;
++    if (!isClientInPlay(player_data[i].client_fd)) continue;
+     // Reset the block they tried to change
+     sc_blockUpdate(player_data[i].client_fd, x, y, z, before);
+     // Broadcast a chat message warning about the limit
+@@ -3357,7 +3360,7 @@ uint16_t getDoorItemFromBlock (uint16_t block) {
+     default: return 0;
+   }
+ }
+-uint8_t getDoorBlockFromItem (uint16_t item) {
++uint16_t getDoorBlockFromItem (uint16_t item) {
+   switch (item) {
+     case I_oak_door: return B_oak_door;
+     case I_spruce_door: return B_spruce_door;
+@@ -3526,15 +3529,15 @@ uint8_t getArmorItemSlot (uint16_t item) {
+ // If `just_check` is set to true, the item doesn't get consumed
+ uint8_t handlePlayerEating (PlayerData *player, uint8_t just_check) {
+ 
+-  // Exit early if player is unable to eat
+-  if (player->hunger >= 20) return false;
+-
+   uint16_t *held_item = &player->inventory_items[player->hotbar];
+   uint8_t *held_count = &player->inventory_count[player->hotbar];
+ 
+   // Exit early if player isn't holding anything
+   if (*held_item == 0 || *held_count == 0) return false;
+ 
++  // Golden apple can be eaten even at full hunger
++  if (player->hunger >= 20 && *held_item != I_golden_apple) return false;
++
+   uint8_t food = 0;
+   uint16_t saturation = 0;
+ 
+@@ -3556,6 +3559,7 @@ uint8_t handlePlayerEating (PlayerData *player, uint8_t just_check) {
+     case I_potato: food = 1; saturation = 300; break;
+     case I_poisonous_potato: food = 2; saturation = 600; break;
+     case I_golden_carrot: food = 6; saturation = 7200; break;
++    case I_golden_apple: food = 4; saturation = 4800; break;
+     case I_cooked_cod: food = 5; saturation = 3000; break;
+     case I_cooked_salmon: food = 6; saturation = 4800; break;
+     case I_cooked_rabbit: food = 5; saturation = 3000; break;
+@@ -3578,6 +3582,7 @@ uint8_t handlePlayerEating (PlayerData *player, uint8_t just_check) {
+   if (just_check) return food != 0;
+ 
+   // Apply saturation and food boost
++  uint16_t eaten_item = *held_item;
+   player->saturation += saturation;
+   player->hunger += food;
+   if (player->hunger > 20) player->hunger = 20;
+@@ -3586,6 +3591,10 @@ uint8_t handlePlayerEating (PlayerData *player, uint8_t just_check) {
+   *held_count -= 1;
+   if (*held_count == 0) *held_item = 0;
+ 
++  if (eaten_item == I_golden_apple) {
++    features_on_golden_apple(player);
++  }
++
+   // Update the client of these changes
+   sc_entityEvent(player->client_fd, player->client_fd, 9);
+   sc_setHealth(player->client_fd, player->health, player->hunger, player->saturation);
+@@ -4422,8 +4431,11 @@ void handlePlayerAction (PlayerData *player, int action, short x, short y, short
+   #endif
+ 
+   if (item) {
+-    spawnItemEntity(x + 0.5, y + 0.5, z + 0.5, item, drop_count, player->dimension, 0, 0, 0, 0, 0);
++    double dvx = ((double)(int)(fast_rand() % 100) - 50.0) * 0.0016;
++    double dvz = ((double)(int)(fast_rand() % 100) - 50.0) * 0.0016;
++    spawnItemEntity(x + 0.5, y + 0.5, z + 0.5, item, drop_count, player->dimension, dvx, 0.18, dvz, 0, 0);
+   }
++  world_save_dirty = 1;
+ 
+   // Ore/spawner XP drops (vanilla values; only when the block is harvestable).
+   if (item || block == B_spawner) {
+@@ -6080,6 +6092,12 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+     return;
+   }
+ 
++  // Extended feature interactions (milk bucket, fishing, bone meal, armor stands,
++  // minecarts, enchanting, brewing, anvil, stonecutter, grindstone, lever, bell, jukebox, cauldron)
++  if (features_handle_use_item(player, x, y, z, face, target, item, count, slot)) {
++    return;
++  }
++
+   // Check interaction with containers when not sneaking
+   if (!(player->flags & 0x04) && face != 255) {
+     if (target == B_crafting_table) {
+@@ -7390,6 +7408,8 @@ void spawnXpOrb (double x, double y, double z, uint8_t value, uint8_t dimension)
+     // Broadcast the orb to all players in the same dimension
+     for (int j = 0; j < MAX_PLAYERS; j++) {
+       if (player_data[j].client_fd == -1) continue;
++      if (player_data[j].flags & 0x20) continue;
++      if (!isClientInPlay(player_data[j].client_fd)) continue;
+       if (player_data[j].dimension != dimension) continue;
+       sc_spawnEntity(
+         player_data[j].client_fd,
+@@ -7451,6 +7471,8 @@ void spawnItemEntity (double x, double y, double z, uint16_t item, uint8_t count
+     if (spawn_dist_sq < 4096.0) spawn_dist_sq = 4096.0; // minimum 64 blocks
+     for (int j = 0; j < MAX_PLAYERS; j++) {
+       if (player_data[j].client_fd == -1) continue;
++      if (player_data[j].flags & 0x20) continue;
++      if (!isClientInPlay(player_data[j].client_fd)) continue;
+       if (player_data[j].dimension != dimension) continue;
+       double dx = player_data[j].x - x;
+       double dz = player_data[j].z - z;
+@@ -7696,8 +7718,8 @@ void tickItemEntities (void) {
+     }
+     #endif
+ 
+-    // Allow pickup immediately (use same logic as XP orbs)
+-    if (item_entity_data[i].age < 10) continue;
++    // Snappy pickup delay (2 ticks = 100ms, vs 10 ticks = 500ms)
++    if (item_entity_data[i].age < 2) continue;
+ 
+     // Check for nearby players to pick up
+     for (int j = 0; j < MAX_PLAYERS; j++) {
+@@ -8217,14 +8239,16 @@ static void spawnMobsAroundPlayer (PlayerData *player) {
+   if (spawn_range > loaded_range) spawn_range = loaded_range;
+   int min_dist = config.mob_spawn_min_distance;
+ 
+-  // Dungeon spawners are block-driven and should keep working even when the
+-  // normal ambient mob cap/range has already been reached.
+-  spawnDungeonMobs(player);
++  // Stagger expensive ambient world scans across ticks and players so they
++  // never pile up into a single multi-hundred-ms spike on single-core hosts.
++  uint32_t _pidx = (uint32_t)(player - player_data);
++  if (((server_ticks + _pidx * 23u) % 40u) == 0u) {
++    spawnDungeonMobs(player);
++  }
+ 
+   // Fish have their own independent cap, so they're not blocked by the
+-  // general mob cap. This is important because the world may have many
+-  // pre-existing mobs loaded from disk.
+-  if (player->dimension == DIMENSION_OVERWORLD && server_ticks % 100 == 0) {
++  // general mob cap. Offset from villager scans by 100 ticks.
++  if (player->dimension == DIMENSION_OVERWORLD && ((server_ticks + _pidx * 23u + 100u) % 200u) == 0u) {
+     spawnFishInWater(player);
+   }
+ 
+@@ -8273,7 +8297,7 @@ static void spawnMobsAroundPlayer (PlayerData *player) {
+     return;
+   }
+ 
+-  if (server_ticks % 100 == 0) spawnVillageVillagers(player);
++  if (((server_ticks + _pidx * 23u) % 200u) == 0u) spawnVillageVillagers(player);
+ 
+   // Passive mob types: Chicken(25), Cow(28), Pig(95), Sheep(106), Rabbit, Fox, Wolf
+   static const uint8_t passive_types[] = { 25, 28, 95, 106, E_RABBIT, E_RABBIT, E_FOX, E_WOLF };
+@@ -8762,6 +8786,8 @@ void interactEntity (int entity_id, int interactor_id) {
+   PlayerData *player;
+   if (getPlayerData(interactor_id, &player)) return;
+ 
++  if (features_handle_interact_entity(player, entity_id)) return;
++
+   int mob_index = -entity_id - 2;
+   if (mob_index < 0 || mob_index >= MAX_MOBS) return;
+   MobData *mob = &mob_data[mob_index];
+@@ -8919,9 +8945,20 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
+ 
+     // Vanilla damage formula: damage = baseDamage * (0.2 + charge^2 * 0.8)
+     float damage_f = (float)base_damage * (0.2f + charge * charge * 0.8f);
++    // Apply Sharpness enchantment & Strength effect bonuses
++    uint8_t sharp = features_get_enchant(player->item_uid[player->hotbar], ENCH_SHARPNESS);
++    if (sharp > 0) damage_f += 0.5f + 0.5f * (float)sharp;
++    int str_lvl = features_get_effect_level(player, EFF_STRENGTH);
++    if (str_lvl > 0) damage_f += 3.0f * (float)str_lvl;
+     damage = (uint8_t)(damage_f + 0.5f);
+     if (damage < 1) damage = 1;
+ 
++    // Intercept attacks on Ender Dragon, Armor Stands, and Minecarts
++    if (features_handle_attack_entity(player, entity_id, damage)) {
++      player->last_attack_time = now_us;
++      return;
++    }
++
+     // ---- Critical Hit ----
+     // A critical hit occurs when a player attacks while falling:
+     // - Player is below their last grounded Y (falling at least 1 block)
+@@ -9054,9 +9091,33 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
+       }
+     }
+ 
++    // Apply Protection enchantment & Fire Resistance / Slow Falling potion effects
++    {
++      uint8_t prot = features_get_armor_protection_total(player);
++      if (prot > 0 && damage_type != D_out_of_world && damage_type != D_starve) {
++        int pct = prot * 4;
++        if (pct > 60) pct = 60;
++        int reduced = (int)effective_damage * (100 - pct) / 100;
++        effective_damage = (uint8_t)(reduced < 1 ? 1 : reduced);
++      }
++      if ((damage_type == D_lava || damage_type == D_hot_floor || damage_type == D_campfire) &&
++          features_get_effect_level(player, EFF_FIRE_RESISTANCE) > 0) {
++        effective_damage = 0;
++      }
++      if (damage_type == D_fall && features_get_effect_level(player, EFF_SLOW_FALLING) > 0) {
++        effective_damage = 0;
++      }
++    }
++
+     // Process health change on the server
+     if (player->health <= effective_damage) {
+ 
++      // Totem of Undying intercepts lethal damage (except void)
++      if (damage_type != D_out_of_world && features_try_totem_save(player)) {
++        return;
++      }
++
++      features_on_player_death(player);
+       dropPlayerInventoryOnDeath(player);
+       player->health = 0;
+       entity_died = true;
+@@ -9138,6 +9199,7 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
+         uint16_t item = player->inventory_items[slot];
+         uint16_t max_damage = getItemMaxDamage(item);
+         if (max_damage == 0 || player->inventory_count[slot] == 0) continue;
++        if (features_should_skip_durability(player, slot)) continue;
+         uint32_t new_damage = (uint32_t)player->inventory_damage[slot] + 1;
+         if (new_damage >= max_damage) {
+           player->inventory_items[slot] = 0;
+@@ -9487,8 +9549,8 @@ void handleServerTick (int64_t time_since_last_tick) {
+   // Get thread pool for parallel operations
+   ThreadPool* pool = get_global_thread_pool();
+ 
+-  // Update player events (parallelized if thread pool is available)
+-  if (pool != NULL) {
++  // Update player events (skip thread-pool hop on single-core hosts to avoid context-switch overhead)
++  if (pool != NULL && get_cpu_count() > 1) {
+     handlePlayerUpdatesParallel(time_since_last_tick, pool);
+   } else {
+     // Fallback to sequential processing
+@@ -9608,6 +9670,66 @@ void handleServerTick (int64_t time_since_last_tick) {
+     }
+   }
+ 
++  // Update Tab list header/footer with live TPS, MSPT, RAM, and block changes once per second
++  if (server_ticks % (uint32_t)TICKS_PER_SECOND == 0) {
++    int online = 0;
++    for (int i = 0; i < MAX_PLAYERS; i++) {
++      if (player_data[i].client_fd != -1 && !(player_data[i].flags & 0x20)) online++;
++    }
++    if (online > 0) {
++      float tps1 = 20.0f, tps5 = 20.0f, mspt_avg = 0.0f, mspt_max = 0.0f;
++      getServerPerfStats(&tps1, &tps5, &mspt_avg, &mspt_max);
++
++      long rss_kb = 0, mem_total_kb = 0, mem_free_kb = 0, mem_avail_kb = 0;
++      FILE *fp = fopen("/proc/self/status", "r");
++      if (fp) {
++        char line[128];
++        while (fgets(line, sizeof(line), fp)) {
++          if (sscanf(line, "VmRSS: %ld kB", &rss_kb) == 1) break;
++        }
++        fclose(fp);
++      }
++      fp = fopen("/proc/meminfo", "r");
++      if (fp) {
++        char line[128];
++        while (fgets(line, sizeof(line), fp)) {
++          sscanf(line, "MemTotal: %ld kB", &mem_total_kb);
++          sscanf(line, "MemFree: %ld kB", &mem_free_kb);
++          sscanf(line, "MemAvailable: %ld kB", &mem_avail_kb);
++        }
++        fclose(fp);
++      }
++      if (mem_avail_kb == 0) mem_avail_kb = mem_free_kb;
++
++      const char *c1 = tps1 >= 18.0f ? "\xC2\xA7""a" : (tps1 >= 14.0f ? "\xC2\xA7""e" : "\xC2\xA7""c");
++      const char *c5 = tps5 >= 18.0f ? "\xC2\xA7""a" : (tps5 >= 14.0f ? "\xC2\xA7""e" : "\xC2\xA7""c");
++      char header[128];
++      char footer[256];
++      int hlen = snprintf(header, sizeof(header),
++        "\xC2\xA7""6\xC2\xA7""lV831 MC 1.21.8 \xC2\xA7""8| \xC2\xA7""7Players: \xC2\xA7""f%d/%d",
++        online, config.max_players);
++      int flen = snprintf(footer, sizeof(footer),
++        "\xC2\xA7""7TPS: %s%.1f\xC2\xA7""7/%s%.1f \xC2\xA7""8| \xC2\xA7""7MSPT: \xC2\xA7""f%.1f/%.1f ms\n"
++        "\xC2\xA7""7RAM: \xC2\xA7""f%.1f\xC2\xA7""7/\xC2\xA7""f%.1f MB \xC2\xA7""8(\xC2\xA7""a%.1f free\xC2\xA7""8) \xC2\xA7""8| \xC2\xA7""7BC: \xC2\xA7""f%d/%d",
++        c1, tps1, c5, tps5, mspt_avg, mspt_max,
++        (float)rss_kb / 1024.0f, (float)mem_total_kb / 1024.0f, (float)mem_avail_kb / 1024.0f,
++        block_changes_count,
++        #ifdef INFINITE_BLOCK_CHANGES
++        block_changes_capacity
++        #else
++        MAX_BLOCK_CHANGES
++        #endif
++        );
++      if (hlen > 0 && flen > 0) {
++        for (int i = 0; i < MAX_PLAYERS; i++) {
++          if (player_data[i].client_fd == -1 || (player_data[i].flags & 0x20)) continue;
++          if (!isClientInPlay(player_data[i].client_fd)) continue;
++          sc_tabList(player_data[i].client_fd, header, (uint16_t)hlen, footer, (uint16_t)flen);
++        }
++      }
++    }
++  }
++
+   // Weather progression - every ~2 seconds (40 ticks)
+   if (config.do_weather_cycle && server_ticks % 40 == 0) {
+     uint8_t weather_changed = 0;
+@@ -9704,8 +9826,9 @@ void handleServerTick (int64_t time_since_last_tick) {
+   }
+   #endif
+ 
+-  // Sync all player inventories and weapon attributes every 2 seconds (40 ticks)
+-  if (server_ticks % 40 == 0) {
++  // Sync all player inventories and weapon attributes every 10 seconds (200 ticks)
++  // to avoid flooding slow links with 41 slot packets per player every 2 seconds.
++  if (server_ticks % 200 == 0) {
+     for (int i = 0; i < MAX_PLAYERS; i++) {
+       PlayerData *player = &player_data[i];
+       if (player->client_fd == -1) continue;
+@@ -9817,6 +9940,8 @@ void handleServerTick (int64_t time_since_last_tick) {
+       mob_data[i].type = 0;
+       for (int j = 0; j < MAX_PLAYERS; j ++) {
+         if (player_data[j].client_fd == -1) continue;
++        if (player_data[j].flags & 0x20) continue;
++        if (!isClientInPlay(player_data[j].client_fd)) continue;
+         // Spawn death smoke particles
+         sc_entityEvent(player_data[j].client_fd, entity_id, 60);
+         // Remove the entity from the client
+@@ -11139,6 +11264,9 @@ void handleServerTick (int64_t time_since_last_tick) {
+   // Tick item entities - check for pickups and despawn
+   tickItemEntities();
+ 
++  // Tick extended lightweight features (effects, fishing, tamed wolves, Ender Dragon)
++  features_tick();
++
+   // Spawn friendly mobs around players at configurable interval
+   if (config.mob_spawn_enabled && config.mob_spawn_interval > 0 &&
+       server_ticks % (uint32_t)config.mob_spawn_interval == 0) {
+@@ -11293,6 +11421,7 @@ static void updatePlayerStateTask(void* arg) {
+         case I_potato: food = 1; saturation = 300; break;
+         case I_poisonous_potato: food = 2; saturation = 600; break;
+         case I_golden_carrot: food = 6; saturation = 7200; break;
++    case I_golden_apple: food = 4; saturation = 4800; break;
+         case I_cooked_cod: food = 5; saturation = 3000; break;
+         case I_cooked_salmon: food = 6; saturation = 4800; break;
+         case I_cooked_rabbit: food = 5; saturation = 3000; break;
+diff --git a/src/serialize.c b/src/serialize.c
+index 10368e7..21e002f 100644
+--- a/src/serialize.c
++++ b/src/serialize.c
+@@ -13,7 +13,9 @@
+   #define FILE_PATH "/littlefs/world.json"
+ #else
+   #include <stdio.h>
++  #include <unistd.h>
+   #define FILE_PATH "world.json"
++  #define FILE_PATH_TMP "world.json.tmp"
+ #endif
+ 
+ #include "tools.h"
+@@ -35,7 +37,12 @@ static cJSON *serializeBlockChanges(void) {
+   cJSON *arr = cJSON_CreateArray();
+   if (!arr) return NULL;
+ 
+-  for (int i = 0; i < block_changes_count; i++) {
++  int end = block_changes_count;
++  while (end > 0 && block_changes[end - 1].block == BLOCK_CHANGE_EMPTY) {
++    end--;
++  }
++
++  for (int i = 0; i < end; i++) {
+     if (block_changes[i].block == BLOCK_CHANGE_EMPTY) {
+       cJSON_AddItemToArray(arr, cJSON_CreateNull());
+       continue;
+@@ -85,17 +92,21 @@ static int deserializeBlockChanges(cJSON *arr) {
+   int count = cJSON_GetArraySize(arr);
+ 
+   #ifdef INFINITE_BLOCK_CHANGES
+-    block_changes_capacity = count + 100;
+-    if (block_changes) free(block_changes);
+-    block_changes = (BlockChange *)calloc(block_changes_capacity, sizeof(BlockChange));
+-    if (!block_changes) return 0;
++    int needed_cap = count + 100;
++    if (needed_cap < 100) needed_cap = 100;
++    if (!block_changes || block_changes_capacity < needed_cap) {
++      BlockChange *nb = (BlockChange *)realloc(block_changes, (size_t)needed_cap * sizeof(BlockChange));
++      if (!nb) return 0;
++      block_changes = nb;
++      block_changes_capacity = needed_cap;
++    }
++    for (int i = count; i < block_changes_capacity; i++) {
++      block_changes[i].block = BLOCK_CHANGE_EMPTY;
++    }
+   #endif
+ 
+   #ifdef INFINITE_BLOCK_CHANGES
+   block_changes_count = count;
+-  for (int i = count; i < block_changes_capacity; i++) {
+-    block_changes[i].block = BLOCK_CHANGE_EMPTY;
+-  }
+   #else
+   if (count > MAX_BLOCK_CHANGES) count = MAX_BLOCK_CHANGES;
+   block_changes_count = count;
+@@ -623,7 +634,12 @@ static int deserializeMobData(cJSON *arr) {
+ }
+ 
+ static int writeWorldJson(void) {
+-  FILE *file = fopen(FILE_PATH, "w");
++  #ifdef ESP_PLATFORM
++  const char *write_path = FILE_PATH;
++  #else
++  const char *write_path = FILE_PATH_TMP;
++  #endif
++  FILE *file = fopen(write_path, "w");
+   if (!file) {
+     logSerializerErrno("Failed to open world.json for writing");
+     return 0;
+@@ -651,7 +667,7 @@ static int writeWorldJson(void) {
+   if (md) cJSON_AddItemToObject(root, "mobs", md);
+   else cJSON_AddArrayToObject(root, "mobs");
+ 
+-  char *json = cJSON_Print(root);
++  char *json = cJSON_PrintUnformatted(root);
+   if (!json) {
+     cJSON_Delete(root);
+     fclose(file);
+@@ -660,19 +676,36 @@ static int writeWorldJson(void) {
+ 
+   size_t len = strlen(json);
+   size_t written = fwrite(json, 1, len, file);
++  int flush_err = fflush(file);
++  #ifndef ESP_PLATFORM
++  int sync_err = fsync(fileno(file));
++  #else
++  int sync_err = 0;
++  #endif
+ 
+   cJSON_Delete(root);
+   free(json);
+-  fclose(file);
++  int close_err = fclose(file);
+   #if defined(__GLIBC__)
+   malloc_trim(0);
+   #endif
+ 
+-  if (written != len) {
++  if (written != len || flush_err != 0 || sync_err != 0 || close_err != 0) {
+     logSerializerErrno("Failed to write all data to world.json");
++    #ifndef ESP_PLATFORM
++    unlink(write_path);
++    #endif
+     return 0;
+   }
+ 
++  #ifndef ESP_PLATFORM
++  if (rename(write_path, FILE_PATH) != 0) {
++    logSerializerErrno("Failed to atomically rename world.json.tmp");
++    return 0;
++  }
++  #endif
++
++  world_save_dirty = 0;
+   return 1;
+ }
+ 
+@@ -822,27 +855,35 @@ int initSerializer(void) {
+   return 0;
+ }
+ 
++volatile int world_save_dirty = 0;
++
++void forceWriteWorldToDisk(void) {
++  writeWorldJson();
++}
++
+ void writeBlockChangesToDisk(int from, int to) {
+   (void)from;
+   (void)to;
+-  writeWorldJson();
++  world_save_dirty = 1;
+ }
+ 
+ void writePlayerDataToDisk(void) {
+-  writeWorldJson();
++  world_save_dirty = 1;
+ }
+ 
+ void writeDataToDiskOnInterval(void) {
+   if (get_program_time() - last_disk_sync_time < DISK_SYNC_INTERVAL) return;
+   last_disk_sync_time = get_program_time();
+-  writePlayerDataToDisk();
++  if (world_save_dirty) {
++    writeWorldJson();
++  }
+ }
+ 
+ #ifdef ALLOW_CHESTS
+ void writeChestChangesToDisk(int chest_idx, uint8_t slot) {
+   (void)chest_idx;
+   (void)slot;
+-  writeWorldJson();
++  world_save_dirty = 1;
+ }
+ #endif
+ 
+diff --git a/src/tools.c b/src/tools.c
+index b8cbf11..8fe778d 100644
+--- a/src/tools.c
++++ b/src/tools.c
+@@ -18,6 +18,8 @@
+   #include <time.h>
+   #ifdef __linux__
+     #include <sched.h>
++    #include <sys/ioctl.h>
++    #include <linux/sockios.h>
+   #endif
+   #ifndef CLOCK_MONOTONIC
+     #define CLOCK_MONOTONIC 1
+@@ -67,6 +69,9 @@ static uint8_t sender_workers_running = 0;
+ static THREAD_LOCAL int current_packet_id = -1;
+ static THREAD_LOCAL size_t packet_buffer_capacity = 0;
+ static THREAD_LOCAL int packet_buffer_failed = 0;
++static THREAD_LOCAL uint8_t tl_chunk_guard_active = 0;
++static THREAD_LOCAL uint8_t tl_chunk_guard_dim = 0;
++static THREAD_LOCAL uint32_t tl_chunk_guard_epoch = 0;
+ 
+ // Queue limits - initialized from config in main()
+ static size_t max_client_send_queue_bytes = 6 * 1024 * 1024;
+@@ -312,6 +317,14 @@ static int enqueue_packet_bytes(int client_fd, uint8_t *data, uint32_t len, uint
+     return -1;
+   }
+ 
++  // Atomically reject stale in-flight chunk packets from a previous dimension.
++  if (packet_id == 0x27 && tl_chunk_guard_active &&
++      (state->dim_epoch != tl_chunk_guard_epoch || state->active_dim != tl_chunk_guard_dim)) {
++    pthread_mutex_unlock(&state->send_mutex);
++    free(pkt);
++    return -1;
++  }
++
+   pkt->generation = state->connection_generation;
+   pkt->sequence = state->next_send_sequence++;
+ 
+@@ -364,6 +377,7 @@ static void* packet_sender_worker(void *arg) {
+   intptr_t idx = (intptr_t)arg;
+   ClientState *state = &client_states[idx];
+ 
++  uint8_t hi_burst = 0;
+   while (true) {
+     pthread_mutex_lock(&state->send_mutex);
+     while (sender_workers_running &&
+@@ -379,15 +393,38 @@ static void* packet_sender_worker(void *arg) {
+       break;
+     }
+ 
+-    // Preserve enqueue order across gameplay/control and chunk packets.
+-    // This keeps Respawn/CenterChunk/Chunk/Teleport dimension-change sequences
+-    // intact while still accounting chunk backlog separately.
++    // Prioritize gameplay/control packets (mob moves, item drops, block updates,
++    // combat, chat, respawn) ahead of queued chunks so they never suffer
++    // head-of-line blocking behind slow chunk transfers. Chunk batches (0x0C/0x0B)
++    // live inside the low-priority queue alongside 0x27 so batch order stays intact.
++    // Send at most 32 consecutive hi packets while lo is non-empty to prevent starvation.
+     OutPacket *pkt = NULL;
+     uint8_t from_chunk_queue = 0;
+-    if (state->send_head_hi != NULL && state->send_head_lo != NULL) {
+-      from_chunk_queue = state->send_head_lo->sequence < state->send_head_hi->sequence;
++    if (state->send_head_hi != NULL && (state->send_head_lo == NULL || hi_burst < 32)) {
++      from_chunk_queue = 0;
++      hi_burst++;
+     } else {
+-      from_chunk_queue = state->send_head_lo != NULL;
++      #if defined(__linux__)
++      // Prevent kernel TCP send-buffer bloat (wmem_default is 300 KB on V831 = ~6s
++      // at 47 KB/s ADB throughput). Throttle chunk writes whenever >8 KB is already
++      // sitting unsent in the kernel socket buffer so high-priority gameplay packets
++      // (mob movement, item drops, block updates) hit the wire immediately.
++      int outq = 0;
++      if (state->client_fd != -1 && ioctl(state->client_fd, TIOCOUTQ, &outq) == 0 && outq > 8192) {
++        struct timespec ts;
++        clock_gettime(CLOCK_REALTIME, &ts);
++        ts.tv_nsec += 10000000;
++        if (ts.tv_nsec >= 1000000000) {
++          ts.tv_sec++;
++          ts.tv_nsec -= 1000000000;
++        }
++        pthread_cond_timedwait(&state->send_cond, &state->send_mutex, &ts);
++        pthread_mutex_unlock(&state->send_mutex);
++        continue;
++      }
++      #endif
++      from_chunk_queue = 1;
++      hi_burst = 0;
+     }
+ 
+     if (from_chunk_queue) {
+@@ -636,7 +673,10 @@ int endPacket (int client_fd) {
+   packet_mode = false;
+   int packet_id = current_packet_id;
+   current_packet_id = -1;
+-  uint8_t is_chunk_packet = packet_id == 0x27;
++  // Route chunk data (0x27) together with chunk batch markers (0x0C start, 0x0B finished)
++  // in the low-priority queue so batches remain strictly ordered while gameplay packets
++  // preempt chunks cleanly.
++  uint8_t is_chunk_packet = (packet_id == 0x27 || packet_id == 0x0B || packet_id == 0x0C);
+ 
+   if (packet_buffer == NULL || packet_buffer_failed || packet_id < 0) {
+     packet_buffer_offset = 0;
+@@ -644,6 +684,18 @@ int endPacket (int client_fd) {
+     return 1;
+   }
+ 
++  // Hard safety guard: never emit Play-only packets while client is in Configuration.
++  {
++    ClientState *cs = get_client_state_by_fd(client_fd);
++    if (cs != NULL && cs->state == STATE_CONFIGURATION) {
++      if (packet_id != 0x01 && packet_id != 0x03 && packet_id != 0x04 &&
++          packet_id != 0x07 && packet_id != 0x0D && packet_id != 0x0E) {
++        packet_buffer_offset = 0;
++        return 1;
++      }
++    }
++  }
++
+   int threshold = getCompressionThreshold(client_fd);
+   int uncompressed_len = packet_buffer_offset;
+   uint8_t *wire_buf = NULL;
+@@ -651,67 +703,59 @@ int endPacket (int client_fd) {
+ 
+   if (threshold > 0 && uncompressed_len >= threshold) {
+     // Compressed format: [Packet Length] [Data Length] [Compressed(Packet ID + Data)]
++    // Reuse per-thread z_stream and scratch output buffer to avoid repeated
++    // deflateInit/deflateEnd (~256 KB internal state alloc/zero) and malloc/free churn.
++    static THREAD_LOCAL z_stream tl_deflate;
++    static THREAD_LOCAL uint8_t tl_deflate_init = 0;
++    static THREAD_LOCAL uint8_t *tl_comp_buf = NULL;
++    static THREAD_LOCAL size_t tl_comp_buf_cap = 0;
+ 
+-    // 1. Compress the data
+-    // Zlib may produce output larger than input for incompressible data, so allocate generously
+     size_t max_compressed_len = compressBound(uncompressed_len);
+-    uint8_t *compressed_buf = malloc(max_compressed_len);
+-    if (!compressed_buf) {
+-      perror("Failed to allocate compression buffer");
+-      packet_buffer_offset = 0;
+-      return 1;
++    if (tl_comp_buf_cap < max_compressed_len) {
++      size_t new_cap = max_compressed_len < 32768 ? 32768 : max_compressed_len;
++      uint8_t *nb = (uint8_t *)realloc(tl_comp_buf, new_cap);
++      if (!nb) {
++        perror("Failed to allocate compression buffer");
++        packet_buffer_offset = 0;
++        return 1;
++      }
++      tl_comp_buf = nb;
++      tl_comp_buf_cap = new_cap;
+     }
+ 
+-    z_stream strm;
+-    strm.zalloc = Z_NULL;
+-    strm.zfree = Z_NULL;
+-    strm.opaque = Z_NULL;
+-    strm.avail_in = uncompressed_len;
+-    strm.next_in = packet_buffer;
+-    strm.avail_out = max_compressed_len;
+-    strm.next_out = compressed_buf;
+-
+-    // Chunk packets dominate outbound bandwidth and CPU time while moving.
+-    // Use best-speed compression for chunk packets to keep the game loop responsive.
+-    int compression_level = is_chunk_packet ? Z_BEST_SPEED : Z_DEFAULT_COMPRESSION;
+-    int ret = deflateInit(&strm, compression_level);
+-    if (ret != Z_OK) {
+-      fprintf(stderr, "deflateInit failed: %d\n", ret);
+-      free(compressed_buf);
+-      packet_buffer_offset = 0;
+-      return 1;
++    if (!tl_deflate_init) {
++      memset(&tl_deflate, 0, sizeof(tl_deflate));
++      tl_deflate.zalloc = Z_NULL;
++      tl_deflate.zfree = Z_NULL;
++      tl_deflate.opaque = Z_NULL;
++      // memLevel=7 uses 128 KB less deflate state than default 8 while staying fast.
++      int init_ret = deflateInit2(&tl_deflate, Z_BEST_SPEED, Z_DEFLATED, 15, 7, Z_DEFAULT_STRATEGY);
++      if (init_ret != Z_OK) {
++        fprintf(stderr, "deflateInit2 failed: %d\n", init_ret);
++        goto send_uncompressed;
++      }
++      tl_deflate_init = 1;
++    } else {
++      deflateReset(&tl_deflate);
+     }
+ 
+-    ret = deflate(&strm, Z_FINISH);
+-    if (ret != Z_STREAM_END) {
+-      fprintf(stderr, "deflate failed: %d\n", ret);
+-      // Fallback: send uncompressed
+-      deflateEnd(&strm);
+-      free(compressed_buf);
+-      // Fall through to uncompressed path below
+-      goto send_uncompressed;
+-    }
++    tl_deflate.avail_in = uncompressed_len;
++    tl_deflate.next_in = packet_buffer;
++    tl_deflate.avail_out = max_compressed_len;
++    tl_deflate.next_out = tl_comp_buf;
+ 
+-    // Verify all input was compressed
+-    if (strm.avail_in != 0) {
+-      fprintf(stderr, "deflate did not consume all input: %u bytes remaining\n", strm.avail_in);
+-      deflateEnd(&strm);
+-      free(compressed_buf);
++    int ret = deflate(&tl_deflate, Z_FINISH);
++    if (ret != Z_STREAM_END || tl_deflate.avail_in != 0) {
+       goto send_uncompressed;
+     }
+ 
+-    int compressed_len = strm.total_out;
++    int compressed_len = (int)tl_deflate.total_out;
+ 
+     // Verify zlib header is present (first two bytes should be valid)
+     if (compressed_len < 2) {
+-      fprintf(stderr, "Compression produced invalid output (too short: %d bytes)\n", compressed_len);
+-      deflateEnd(&strm);
+-      free(compressed_buf);
+       goto send_uncompressed;
+     }
+ 
+-    deflateEnd(&strm);
+-
+     // 2. Build wire packet
+     int data_length_size = sizeVarInt(uncompressed_len);
+     int packet_length = data_length_size + compressed_len;
+@@ -719,16 +763,14 @@ int endPacket (int client_fd) {
+     wire_len = packet_length_size + data_length_size + compressed_len;
+     wire_buf = (uint8_t *)malloc(wire_len);
+     if (!wire_buf) {
+-      free(compressed_buf);
+       packet_buffer_offset = 0;
+       return 1;
+     }
+     int off = 0;
+     off += writeVarIntToBuffer(packet_length, wire_buf + off);
+     off += writeVarIntToBuffer(uncompressed_len, wire_buf + off);
+-    memcpy(wire_buf + off, compressed_buf, compressed_len);
++    memcpy(wire_buf + off, tl_comp_buf, compressed_len);
+ 
+-    free(compressed_buf);
+     packet_buffer_offset = 0;
+     int enq_res = enqueue_packet_bytes(client_fd, wire_buf, wire_len, is_chunk_packet, packet_id);
+     terminal_ui_record_packet_out(wire_len, is_chunk_packet, enq_res == 0);
+@@ -853,6 +895,72 @@ void clear_client_send_queue (int client_fd) {
+   pthread_mutex_unlock(&state->send_mutex);
+ }
+ 
++// Drop only stale low-priority chunk packets (used on dimension respawn so a
++// 16-section Nether chunk can never arrive after switching to 24-section Overworld,
++// or vice versa, while keeping high-priority gameplay packets intact).
++void clear_client_chunk_queue (int client_fd) {
++  ClientState *state = get_client_state_by_fd(client_fd);
++  if (state == NULL) return;
++  pthread_mutex_lock(&state->send_mutex);
++  while (state->send_head_lo) {
++    OutPacket *next = state->send_head_lo->next;
++    free(state->send_head_lo->data);
++    free(state->send_head_lo);
++    state->send_head_lo = next;
++  }
++  state->send_tail_lo = NULL;
++  if (state->queued_bytes >= state->queued_chunk_bytes) {
++    state->queued_bytes -= state->queued_chunk_bytes;
++  } else {
++    state->queued_bytes = 0;
++  }
++  state->queued_chunk_bytes = 0;
++  pthread_mutex_unlock(&state->send_mutex);
++}
++
++void client_begin_dimension (int client_fd, uint8_t dim) {
++  ClientState *state = get_client_state_by_fd(client_fd);
++  if (state == NULL) return;
++  pthread_mutex_lock(&state->send_mutex);
++  state->active_dim = dim;
++  state->dim_epoch++;
++  if (state->dim_epoch == 0) state->dim_epoch = 1;
++  while (state->send_head_lo) {
++    OutPacket *next = state->send_head_lo->next;
++    free(state->send_head_lo->data);
++    free(state->send_head_lo);
++    state->send_head_lo = next;
++  }
++  state->send_tail_lo = NULL;
++  if (state->queued_bytes >= state->queued_chunk_bytes) {
++    state->queued_bytes -= state->queued_chunk_bytes;
++  } else {
++    state->queued_bytes = 0;
++  }
++  state->queued_chunk_bytes = 0;
++  pthread_mutex_unlock(&state->send_mutex);
++}
++
++uint32_t get_client_dim_epoch (int client_fd, uint8_t *out_dim) {
++  ClientState *state = get_client_state_by_fd(client_fd);
++  if (state == NULL) return 0;
++  pthread_mutex_lock(&state->send_mutex);
++  if (state->client_fd != client_fd) {
++    pthread_mutex_unlock(&state->send_mutex);
++    return 0;
++  }
++  uint32_t epoch = state->dim_epoch;
++  if (out_dim) *out_dim = state->active_dim;
++  pthread_mutex_unlock(&state->send_mutex);
++  return epoch;
++}
++
++void set_chunk_packet_epoch_guard (uint8_t active, uint8_t dim, uint32_t epoch) {
++  tl_chunk_guard_active = active;
++  tl_chunk_guard_dim = dim;
++  tl_chunk_guard_epoch = epoch;
++}
++
+ // Drain old sent packets from the queue to free memory
+ // Keeps packets that haven't been sent yet
+ static void drain_sent_packets_locked(ClientState *state) {
+@@ -880,17 +988,11 @@ static void drain_sent_packets_locked(ClientState *state) {
+   state->queued_bytes = 0;
+ }
+ 
+-// Periodically call to free memory from old sent packets
++// Already-sent packets are freed immediately by packet_sender_worker.
++// Never drop unsent packets from active queues — doing so silently lost
++// item drops, mob updates, block updates, and chunks during chunk bursts.
+ void drain_client_queues(void) {
+-  for (int i = 0; i < MAX_PLAYERS; i++) {
+-    if (client_states[i].client_fd == -1) continue;
+-    pthread_mutex_lock(&client_states[i].send_mutex);
+-    // Only drain if there's significant backlog
+-    if (client_states[i].queued_bytes > max_client_chunk_queue_bytes / 2) {
+-      drain_sent_packets_locked(&client_states[i]);
+-    }
+-    pthread_mutex_unlock(&client_states[i].send_mutex);
+-  }
++  (void)drain_sent_packets_locked;
+ }
+ 
+ size_t get_client_send_queue_bytes (int client_fd) {
+diff --git a/src/worldgen.c b/src/worldgen.c
+index eeed627..789a12c 100644
+--- a/src/worldgen.c
++++ b/src/worldgen.c
+@@ -3083,10 +3083,92 @@ static uint16_t get_ground_cover_block_at(int x, int z, uint8_t height, uint8_t
+   }
+ }
+ 
++// Lightweight deterministic structures (Igloo, Desert Temple, Buried Treasure).
++// Computed purely from coordinates + world_seed during chunk generation -> zero RAM, zero tick cost.
++static uint32_t light_struct_hash(int cx, int cz, uint32_t salt) {
++  uint32_t h = (uint32_t)cx * 374761393u + (uint32_t)cz * 668265263u + world_seed + salt;
++  h = (h ^ (h >> 13)) * 1274126177u;
++  return h ^ (h >> 16);
++}
++
++static uint16_t getLightStructureBlockAt(int x, int y, int z, ChunkAnchor anchor, uint8_t height) {
++  // Cell-grid placement (1 candidate per 256x256 block cell for temples/igloos, 1 per 192x192 for buried treasure)
++  // Igloo in snowy plains
++  if (anchor.biome == W_snowy_plains && height >= 62 && height <= 95 && y >= (int)height && y <= (int)height + 5) {
++    int cell_x = x >= 0 ? x / 256 : (x - 255) / 256;
++    int cell_z = z >= 0 ? z / 256 : (z - 255) / 256;
++    uint32_t h = light_struct_hash(cell_x, cell_z, 0x16100u);
++    if ((h & 3u) == 0u) {
++      int ox = cell_x * 256 + 64 + (int)((h >> 4) & 127u);
++      int oz = cell_z * 256 + 64 + (int)((h >> 12) & 127u);
++      int dx = x - ox, dz = z - oz, dy = y - (int)height;
++      int adx = dx < 0 ? -dx : dx, adz = dz < 0 ? -dz : dz;
++      if (adx <= 3 && adz <= 3) {
++        if (dy == 0) return B_white_wool;
++        int d2 = dx * dx + dz * dz;
++        if (dz == 3 && dx == 0 && (dy == 1 || dy == 2)) return B_air; // Entrance
++        if (dy <= 2 && d2 >= 5 && d2 <= 10) return (dy == 2 && adx == 3 && adz == 0) ? B_ice : B_snow_block;
++        if (dy == 3 && d2 >= 2 && d2 <= 6) return B_snow_block;
++        if (dy == 4 && d2 <= 2) return B_snow_block;
++        if (dy == 1 && dx == -1 && dz == -1) return B_crafting_table;
++        if (dy == 1 && dx == 1 && dz == -1) return B_furnace;
++        if (dy >= 1 && dy <= 3 && d2 < 5) return B_air;
++      }
++    }
++  }
++
++  // Desert Temple (stepped sandstone pyramid + inner loot chest)
++  if (anchor.biome == W_desert && height >= 62 && height <= 95 && y >= (int)height - 1 && y <= (int)height + 7) {
++    int cell_x = x >= 0 ? x / 320 : (x - 319) / 320;
++    int cell_z = z >= 0 ? z / 320 : (z - 319) / 320;
++    uint32_t h = light_struct_hash(cell_x, cell_z, 0xD35E47u);
++    if ((h & 3u) == 0u) {
++      int ox = cell_x * 320 + 80 + (int)((h >> 4) & 127u);
++      int oz = cell_z * 320 + 80 + (int)((h >> 12) & 127u);
++      int dx = x - ox, dz = z - oz, dy = y - (int)height;
++      int adx = dx < 0 ? -dx : dx, adz = dz < 0 ? -dz : dz;
++      int m = adx > adz ? adx : adz;
++      if (m <= 6) {
++        if (dy == -1 || dy == 0) return B_sandstone;
++        if (dy >= 1 && dy <= 3) {
++          if (m == 6) {
++            if (dz == 6 && adx == 0 && dy <= 2) return B_air; // Entrance
++            return (adx == 6 && adz == 6) ? B_chiseled_sandstone : B_cut_sandstone;
++          }
++          if (dy == 1 && dx == 0 && dz == 0) return B_chest;
++          return B_air;
++        }
++        int rim = 9 - dy; // dy=4->5, dy=5->4, dy=6->3, dy=7->2
++        if (dy >= 4 && dy <= 7 && m == rim) return B_sandstone;
++        if (dy == 7 && m < rim) return B_chiseled_sandstone;
++      }
++    }
++  }
++
++  // Buried Treasure chest (marked by a subtle mossy cobblestone tile at surface)
++  if (height >= 60 && height <= 72 && (y == (int)height || y == (int)height - 3)) {
++    int cell_x = x >= 0 ? x / 192 : (x - 191) / 192;
++    int cell_z = z >= 0 ? z / 192 : (z - 191) / 192;
++    uint32_t h = light_struct_hash(cell_x, cell_z, 0x7BEA5u);
++    if ((h & 7u) == 0u) {
++      int ox = cell_x * 192 + 32 + (int)((h >> 4) & 127u);
++      int oz = cell_z * 192 + 32 + (int)((h >> 12) & 127u);
++      if (x == ox && z == oz) {
++        if (y == (int)height) return B_mossy_cobblestone;
++        if (y == (int)height - 3) return B_chest;
++      }
++    }
++  }
++
++  return 0xFFFF;
++}
++
+ uint16_t getTerrainAtFromCache (int x, int y, int z, ChunkAnchor anchor, uint8_t height) {
+   if (y >= 55 && y <= 140) {
+     uint16_t vb = getVillageBlockAt(x, y, z, height);
+     if (vb != 0xFFFF) return vb;
++    uint16_t ls = getLightStructureBlockAt(x, y, z, anchor, height);
++    if (ls != 0xFFFF) return ls;
+   }
+ 
+   if (y >= 16 && y <= 48) {
