@@ -42,12 +42,34 @@ static void features_damage_held_item(PlayerData *player, uint8_t slot, uint16_t
 #define MAX_ARMOR_STANDS 8
 #define MAX_MINECARTS 4
 #define MAX_TAMED_WOLVES 16
+#define MAX_END_CRYSTALS 10
+#define MAX_DRAGON_FIREBALLS 2
+#define MAX_BREATH_CLOUDS 3
+
+// Additional 1.21.8 (protocol 772) entity type IDs verified from registries.json
+#define E_AREA_EFFECT_CLOUD_ID 3
+#define E_DRAGON_FIREBALL_ID   35
+
+// 1.21.8 (protocol 772) Ender Dragon & explosion sound IDs verified from registries.json
+#define S_DRAGON_AMBIENT    501
+#define S_DRAGON_DEATH      502
+#define S_DRAGON_FB_EXPLODE 503
+#define S_DRAGON_FLAP       504
+#define S_DRAGON_GROWL      505
+#define S_DRAGON_HURT       506
+#define S_DRAGON_SHOOT      507
+#ifndef S_GENERIC_EXPLODE
+#define S_GENERIC_EXPLODE   615
+#endif
 
 // Negative synthetic entity IDs well clear of mobs (-2..-65), orbs, items, projectiles
-#define ARMOR_STAND_EID_BASE (-2000)
-#define MINECART_EID_BASE    (-2100)
-#define BOBBER_EID_BASE      (-2200)
-#define DRAGON_EID           (-2300)
+#define ARMOR_STAND_EID_BASE     (-2000)
+#define MINECART_EID_BASE        (-2100)
+#define BOBBER_EID_BASE          (-2200)
+#define DRAGON_EID               (-2300)
+#define END_CRYSTAL_EID_BASE     (-2400)
+#define DRAGON_FIREBALL_EID_BASE (-2420)
+#define BREATH_CLOUD_EID_BASE    (-2430)
 
 static const uint8_t DRAGON_BOSS_UUID[16] = {
   0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00, 0x4E, 0x44,
@@ -526,32 +548,278 @@ static void broadcast_remove_simple(int eid) {
   }
 }
 
-// ---------------- Ender Dragon Boss + Exit Portal ----------------
+// ---------------- Ender Dragon Boss + End Crystals + Exit Portal ----------------
+// Pillar coordinates match src/worldgen.c:getEndBlockAt() identically.
+static const int8_t  PILLAR_X[MAX_END_CRYSTALS] = {  42,  34,  13, -13, -34, -42, -34, -13,  13,  34 };
+static const int8_t  PILLAR_Z[MAX_END_CRYSTALS] = {   0,  25,  40,  40,  25,   0, -25, -40, -40, -25 };
+static const uint8_t PILLAR_H[MAX_END_CRYSTALS] = {  76,  79,  82,  85,  88,  91,  94,  97, 100, 103 };
+
+enum {
+  DRAGON_PHASE_CIRCLING = 0,
+  DRAGON_PHASE_STRAFING = 1,
+  DRAGON_PHASE_CHARGING = 2,
+  DRAGON_PHASE_LANDING  = 3,
+  DRAGON_PHASE_PERCHING = 4,
+  DRAGON_PHASE_TAKEOFF  = 5,
+  DRAGON_PHASE_DYING    = 6
+};
+
+typedef struct {
+  uint8_t active;
+  double x, y, z;
+  double vx, vy, vz;
+  int life;
+} DragonFireball;
+
+typedef struct {
+  uint8_t active;
+  double x, y, z;
+  int life;
+  int dmg_cd;
+} BreathCloud;
+
 static uint8_t dragon_alive = 0;
 static uint8_t dragon_defeated = 0;
 static uint8_t dragon_spawned_for_client[MAX_PLAYERS];
+static uint8_t crystal_alive[MAX_END_CRYSTALS];
+static uint8_t crystal_spawned[MAX_PLAYERS][MAX_END_CRYSTALS];
+static DragonFireball dragon_fireballs[MAX_DRAGON_FIREBALLS];
+static BreathCloud breath_clouds[MAX_BREATH_CLOUDS];
 static int dragon_hp = 200;
-static double dragon_x = 0.0, dragon_y = 82.0, dragon_z = 24.0;
+static int dragon_phase = DRAGON_PHASE_CIRCLING;
+static int dragon_phase_ticks = 0;
+static int dragon_perched_dmg = 0;
+static int dragon_charge_hit_cd = 0;
+static int dragon_target_fd = -1;
+static int dragon_last_attacker_fd = -1;
+static double dragon_charge_tx = 0.0, dragon_charge_ty = 72.0, dragon_charge_tz = 0.0;
+static double dragon_x = 0.0, dragon_y = 86.0, dragon_z = 36.0;
 static float dragon_angle = 0.0f;
-static int dragon_attack_cd = 60;
+static float dragon_yaw = 0.0f;
+static float dragon_pitch = 0.0f;
+
+static void make_indexed_uuid(uint8_t out[16], uint8_t tag, uint8_t idx) {
+  static const uint8_t base[14] = {
+    0x12, 0x34, 0x56, 0x78, 0x00, 0x00, 0x4E, 0x44,
+    0x80, 0x03, 0xE1, 0xD0, 0x00, 0x00
+  };
+  memcpy(out, base, 14);
+  out[14] = tag;
+  out[15] = idx;
+}
+
+static void broadcast_end_sound(int sound_id, double x, double y, double z, float volume, float pitch) {
+  for (int i = 0; i < MAX_PLAYERS; i++) {
+    PlayerData *p = &player_data[i];
+    if (p->client_fd == -1 || (p->flags & 0x20)) continue;
+    if (!feat_client_in_play(p->client_fd)) continue;
+    if (p->dimension != DIMENSION_END) continue;
+    sc_soundEffect(p->client_fd, sound_id, SOUND_CATEGORY_HOSTILE, x, y, z, volume, pitch);
+  }
+}
+
+static void clear_dragon_projectiles(void) {
+  for (int f = 0; f < MAX_DRAGON_FIREBALLS; f++) {
+    if (dragon_fireballs[f].active) {
+      dragon_fireballs[f].active = 0;
+      broadcast_remove_simple(DRAGON_FIREBALL_EID_BASE - f);
+    }
+  }
+  for (int c = 0; c < MAX_BREATH_CLOUDS; c++) {
+    if (breath_clouds[c].active) {
+      breath_clouds[c].active = 0;
+      broadcast_remove_simple(BREATH_CLOUD_EID_BASE - c);
+    }
+  }
+}
+
+static float dragon_yaw_from_vel(double vx, double vz) {
+  // Vanilla Ender Dragon model faces backwards (+180 degrees).
+  return atan2f((float)(-vx), (float)vz) * 57.2957795f + 180.0f;
+}
+
+static double dragon_move_toward(double tx, double ty, double tz, double speed) {
+  double dx = tx - dragon_x;
+  double dy = ty - dragon_y;
+  double dz = tz - dragon_z;
+  double dist = sqrt(dx * dx + dy * dy + dz * dz);
+  if (dist > 0.001) {
+    double step = (dist < speed) ? dist : speed;
+    double vx = (dx / dist) * step;
+    double vy = (dy / dist) * step;
+    double vz = (dz / dist) * step;
+    dragon_x += vx;
+    dragon_y += vy;
+    dragon_z += vz;
+    if (vx * vx + vz * vz > 0.0001) {
+      dragon_yaw = dragon_yaw_from_vel(vx, vz);
+    }
+    double horiz = sqrt(vx * vx + vz * vz);
+    dragon_pitch = (horiz > 0.001) ? (float)(-atan2(vy, horiz) * 35.0) : 0.0f;
+  }
+  return dist;
+}
+
+static PlayerData *find_nearest_end_player(double x, double y, double z, double *out_dist) {
+  PlayerData *best = NULL;
+  double best_d2 = 1e18;
+  for (int i = 0; i < MAX_PLAYERS; i++) {
+    PlayerData *p = &player_data[i];
+    if (p->client_fd == -1 || (p->flags & 0x20)) continue;
+    if (!feat_client_in_play(p->client_fd) || p->dimension != DIMENSION_END) continue;
+    if (p->health == 0) continue;
+    double dx = (double)p->x - x;
+    double dy = (double)p->y - y;
+    double dz = (double)p->z - z;
+    double d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 < best_d2) {
+      best_d2 = d2;
+      best = p;
+    }
+  }
+  if (out_dist) *out_dist = best ? sqrt(best_d2) : 1e9;
+  return best;
+}
+
+static void dragon_spawn_breath_cloud(double x, double y, double z) {
+  int slot = 0;
+  int lowest_life = breath_clouds[0].life;
+  for (int c = 0; c < MAX_BREATH_CLOUDS; c++) {
+    if (!breath_clouds[c].active) { slot = c; break; }
+    if (breath_clouds[c].life < lowest_life) {
+      lowest_life = breath_clouds[c].life;
+      slot = c;
+    }
+  }
+  if (breath_clouds[slot].active) {
+    broadcast_remove_simple(BREATH_CLOUD_EID_BASE - slot);
+  }
+  // Snap down to nearby solid ground so the cloud hovers right where players stand
+  int ix = (int)floor(x);
+  int iy = (int)floor(y);
+  int iz = (int)floor(z);
+  if (iy > 100) iy = 100;
+  if (iy < 45) iy = 45;
+  double gy = y;
+  for (int sy = iy + 2; sy >= iy - 12 && sy >= 40; sy--) {
+    if (getBlockAt2((short)ix, (int16_t)sy, (short)iz, DIMENSION_END) != B_air) {
+      gy = (double)(sy + 1) + 0.1;
+      break;
+    }
+  }
+  breath_clouds[slot].active = 1;
+  breath_clouds[slot].x = x;
+  breath_clouds[slot].y = gy;
+  breath_clouds[slot].z = z;
+  breath_clouds[slot].life = 120; // 6 seconds
+  breath_clouds[slot].dmg_cd = 10;
+  uint8_t uuid[16];
+  make_indexed_uuid(uuid, 0xBC, (uint8_t)slot);
+  for (int i = 0; i < MAX_PLAYERS; i++) {
+    PlayerData *p = &player_data[i];
+    if (p->client_fd == -1 || (p->flags & 0x20)) continue;
+    if (!feat_client_in_play(p->client_fd) || p->dimension != DIMENSION_END) continue;
+    sc_spawnEntity(p->client_fd, BREATH_CLOUD_EID_BASE - slot, uuid, E_AREA_EFFECT_CLOUD_ID,
+      x, gy, z, 0, 0, 0, 0, 0);
+  }
+}
+
+static void dragon_spawn_fireball(double sx, double sy, double sz, double tx, double ty, double tz) {
+  int slot = -1;
+  for (int f = 0; f < MAX_DRAGON_FIREBALLS; f++) {
+    if (!dragon_fireballs[f].active) { slot = f; break; }
+  }
+  if (slot < 0) return;
+  double dx = tx - sx;
+  double dy = ty - sy;
+  double dz = tz - sz;
+  double dist = sqrt(dx * dx + dy * dy + dz * dz);
+  if (dist < 0.01) return;
+  double speed = 0.95;
+  double vx = (dx / dist) * speed;
+  double vy = (dy / dist) * speed;
+  double vz = (dz / dist) * speed;
+  dragon_fireballs[slot].active = 1;
+  dragon_fireballs[slot].x = sx;
+  dragon_fireballs[slot].y = sy;
+  dragon_fireballs[slot].z = sz;
+  dragon_fireballs[slot].vx = vx;
+  dragon_fireballs[slot].vy = vy;
+  dragon_fireballs[slot].vz = vz;
+  dragon_fireballs[slot].life = 100;
+  uint8_t uuid[16];
+  make_indexed_uuid(uuid, 0xFB, (uint8_t)slot);
+  for (int i = 0; i < MAX_PLAYERS; i++) {
+    PlayerData *p = &player_data[i];
+    if (p->client_fd == -1 || (p->flags & 0x20)) continue;
+    if (!feat_client_in_play(p->client_fd) || p->dimension != DIMENSION_END) continue;
+    sc_spawnEntity(p->client_fd, DRAGON_FIREBALL_EID_BASE - slot, uuid, E_DRAGON_FIREBALL_ID,
+      sx, sy, sz, 0, 0, (int16_t)(vx * 8000.0), (int16_t)(vy * 8000.0), (int16_t)(vz * 8000.0));
+  }
+  broadcast_end_sound(S_DRAGON_SHOOT, sx, sy, sz, 3.0f, 1.0f);
+}
 
 int features_dragon_is_alive(void) { return dragon_alive; }
 int features_dragon_hp(void) { return dragon_hp; }
 
+int features_end_crystals_alive(void) {
+  int n = 0;
+  for (int i = 0; i < MAX_END_CRYSTALS; i++) {
+    if (crystal_alive[i]) n++;
+  }
+  return n;
+}
+
+const char *features_dragon_phase_name(void) {
+  if (dragon_defeated) return "Defeated";
+  if (!dragon_alive) return "Inactive";
+  switch (dragon_phase) {
+    case DRAGON_PHASE_CIRCLING: return "Circling";
+    case DRAGON_PHASE_STRAFING: return "Strafing";
+    case DRAGON_PHASE_CHARGING: return "Charging";
+    case DRAGON_PHASE_LANDING:  return "Landing";
+    case DRAGON_PHASE_PERCHING: return "Perched";
+    case DRAGON_PHASE_TAKEOFF:  return "Takeoff";
+    case DRAGON_PHASE_DYING:    return "Dying";
+    default:                    return "Circling";
+  }
+}
+
 void features_dragon_reset(void) {
+  if (dragon_alive) broadcast_remove_simple(DRAGON_EID);
+  for (int c = 0; c < MAX_END_CRYSTALS; c++) {
+    if (crystal_alive[c]) broadcast_remove_simple(END_CRYSTAL_EID_BASE - c);
+    crystal_alive[c] = 1;
+  }
+  clear_dragon_projectiles();
+  for (int i = 0; i < MAX_PLAYERS; i++) {
+    if (dragon_spawned_for_client[i] && player_data[i].client_fd != -1) {
+      sc_bossBarRemove(player_data[i].client_fd, DRAGON_BOSS_UUID);
+    }
+    dragon_spawned_for_client[i] = 0;
+    memset(crystal_spawned[i], 0, sizeof(crystal_spawned[i]));
+  }
   dragon_alive = 0;
   dragon_defeated = 0;
   dragon_hp = 200;
-  memset(dragon_spawned_for_client, 0, sizeof(dragon_spawned_for_client));
+  dragon_phase = DRAGON_PHASE_CIRCLING;
+  dragon_phase_ticks = 180;
+  dragon_perched_dmg = 0;
+  dragon_charge_hit_cd = 0;
+  dragon_target_fd = -1;
+  dragon_last_attacker_fd = -1;
+}
+
+static int find_end_fountain_y(void) {
+  // Fountain bedrock rim sits at (0, 64, 3) in src/worldgen.c:getEndBlockAt()
+  for (int y = 72; y >= 56; y--) {
+    if (getBlockAt2(0, (int16_t)y, 3, DIMENSION_END) == B_bedrock) return y;
+  }
+  return 64;
 }
 
 static void build_end_exit_portal(void) {
-  // Find surface height near (0,0) in End
-  int py = 64;
-  for (int y = 120; y >= 40; y--) {
-    uint16_t b = getBlockAt2(0, (int16_t)y, 0, DIMENSION_END);
-    if (b != B_air) { py = y; break; }
-  }
+  int py = find_end_fountain_y();
   for (int dz = -2; dz <= 2; dz++) {
     for (int dx = -2; dx <= 2; dx++) {
       int dist2 = dx * dx + dz * dz;
@@ -564,11 +832,49 @@ static void build_end_exit_portal(void) {
       }
     }
   }
-  // Center bedrock pillar + torch
+  // Center bedrock pillar + torch + Dragon Egg item drop
   for (int h = 0; h <= 3; h++) {
     makeBlockChange(0, (int16_t)(py + h), 0, B_bedrock, DIMENSION_END);
   }
   makeBlockChange(0, (int16_t)(py + 4), 0, B_torch, DIMENSION_END);
+  spawnItemEntity(0.5, (double)(py + 4.5), 0.5, I_dragon_egg, 1, DIMENSION_END, 0, 0.25, 0, 0, 0);
+}
+
+static void finish_dragon_death(void) {
+  dragon_alive = 0;
+  dragon_defeated = 1;
+  clear_dragon_projectiles();
+  broadcast_remove_simple(DRAGON_EID);
+  build_end_exit_portal();
+
+  PlayerData *killer = NULL;
+  if (dragon_last_attacker_fd != -1) {
+    getPlayerData(dragon_last_attacker_fd, &killer);
+  }
+  if (!killer) killer = find_nearest_end_player(0.0, 64.0, 0.0, NULL);
+  if (killer) {
+    killer->xp_total += 12000;
+    uint16_t lvl = 0;
+    int rem = killer->xp_total;
+    while (rem >= (lvl < 16 ? 2 * lvl + 7 : (lvl < 31 ? 5 * lvl - 38 : 9 * lvl - 158))) {
+      rem -= (lvl < 16 ? 2 * lvl + 7 : (lvl < 31 ? 5 * lvl - 38 : 9 * lvl - 158));
+      lvl++;
+    }
+    killer->xp_level = lvl;
+    sc_setExperience(killer->client_fd, killer->xp_total, killer->xp_level, 0.0f);
+  }
+
+  const char title[] = "\xC2\xA7""dEnder Dragon Defeated!";
+  const char chat[] = "\xC2\xA7""d[End] \xC2\xA7""fThe Ender Dragon has fallen! The exit portal is open and a Dragon Egg dropped at (0, 0).";
+  for (int i = 0; i < MAX_PLAYERS; i++) {
+    if (player_data[i].client_fd == -1 || (player_data[i].flags & 0x20)) continue;
+    if (dragon_spawned_for_client[i]) {
+      sc_bossBarRemove(player_data[i].client_fd, DRAGON_BOSS_UUID);
+      dragon_spawned_for_client[i] = 0;
+    }
+    sc_titleText(player_data[i].client_fd, title, (uint16_t)(sizeof(title) - 1));
+    sc_systemChat(player_data[i].client_fd, (char *)chat, (uint16_t)(sizeof(chat) - 1));
+  }
 }
 
 void features_dragon_spawn_if_needed(void) {
@@ -576,16 +882,30 @@ void features_dragon_spawn_if_needed(void) {
   dragon_alive = 1;
   dragon_hp = 200;
   dragon_angle = 0.0f;
-  dragon_x = 24.0;
-  dragon_y = 82.0;
+  dragon_x = 36.0;
+  dragon_y = 86.0;
   dragon_z = 0.0;
-  dragon_attack_cd = 60;
+  dragon_yaw = 0.0f;
+  dragon_pitch = 0.0f;
+  dragon_phase = DRAGON_PHASE_CIRCLING;
+  dragon_phase_ticks = 180;
+  dragon_perched_dmg = 0;
+  dragon_charge_hit_cd = 0;
+  dragon_target_fd = -1;
+  dragon_last_attacker_fd = -1;
+  for (int c = 0; c < MAX_END_CRYSTALS; c++) crystal_alive[c] = 1;
   memset(dragon_spawned_for_client, 0, sizeof(dragon_spawned_for_client));
+  memset(crystal_spawned, 0, sizeof(crystal_spawned));
+  clear_dragon_projectiles();
 }
 
 void features_dragon_damage(PlayerData *attacker, int damage) {
-  if (!dragon_alive) return;
+  if (!dragon_alive || dragon_phase == DRAGON_PHASE_DYING) return;
   if (damage < 1) damage = 1;
+  if (attacker) dragon_last_attacker_fd = attacker->client_fd;
+  if (dragon_phase == DRAGON_PHASE_PERCHING) {
+    dragon_perched_dmg += damage;
+  }
   dragon_hp -= damage;
   if (dragon_hp < 0) dragon_hp = 0;
 
@@ -597,34 +917,13 @@ void features_dragon_damage(PlayerData *attacker, int damage) {
     sc_bossBarHealth(player_data[i].client_fd, DRAGON_BOSS_UUID, ratio);
     sc_damageEvent(player_data[i].client_fd, DRAGON_EID, 1);
   }
+  broadcast_end_sound(S_DRAGON_HURT, dragon_x, dragon_y, dragon_z, 3.0f, 1.0f);
 
   if (dragon_hp <= 0) {
-    dragon_alive = 0;
-    dragon_defeated = 1;
-    broadcast_remove_simple(DRAGON_EID);
-    build_end_exit_portal();
-    if (attacker) {
-      attacker->xp_total += 12000;
-      uint16_t lvl = 0;
-      int rem = attacker->xp_total;
-      while (rem >= (lvl < 16 ? 2 * lvl + 7 : (lvl < 31 ? 5 * lvl - 38 : 9 * lvl - 158))) {
-        rem -= (lvl < 16 ? 2 * lvl + 7 : (lvl < 31 ? 5 * lvl - 38 : 9 * lvl - 158));
-        lvl++;
-      }
-      attacker->xp_level = lvl;
-      sc_setExperience(attacker->client_fd, attacker->xp_total, attacker->xp_level, 0.0f);
-    }
-    const char title[] = "\xC2\xA7""dEnder Dragon Defeated!";
-    const char chat[] = "\xC2\xA7""d[End] \xC2\xA7""fThe Ender Dragon has fallen! An exit portal opened at (0, 0).";
-    for (int i = 0; i < MAX_PLAYERS; i++) {
-      if (player_data[i].client_fd == -1 || (player_data[i].flags & 0x20)) continue;
-      if (dragon_spawned_for_client[i]) {
-        sc_bossBarRemove(player_data[i].client_fd, DRAGON_BOSS_UUID);
-        dragon_spawned_for_client[i] = 0;
-      }
-      sc_titleText(player_data[i].client_fd, title, (uint16_t)(sizeof(title) - 1));
-      sc_systemChat(player_data[i].client_fd, (char *)chat, (uint16_t)(sizeof(chat) - 1));
-    }
+    dragon_phase = DRAGON_PHASE_DYING;
+    dragon_phase_ticks = 60; // 3-second finale
+    clear_dragon_projectiles();
+    broadcast_end_sound(S_DRAGON_DEATH, dragon_x, dragon_y, dragon_z, 4.0f, 1.0f);
   }
 }
 
@@ -649,6 +948,7 @@ void features_on_player_disconnect(int client_fd) {
       fishing_states[i].active = 0;
       player_mounted_cart[i] = -1;
       dragon_spawned_for_client[i] = 0;
+      memset(crystal_spawned[i], 0, sizeof(crystal_spawned[i]));
     }
   }
 }
@@ -774,16 +1074,254 @@ void features_tick(void) {
     }
   }
 
-  // 4. Ender Dragon boss tick (ONLY runs when at least one player is in the End!)
+  // 4. Ender Dragon boss + End Crystals + Fireballs + Breath Clouds (ONLY when a player is in the End!)
   if (end_players > 0) {
     features_dragon_spawn_if_needed();
     if (dragon_alive) {
-      dragon_angle += 0.045f;
-      dragon_x = cosf(dragon_angle) * 26.0;
-      dragon_z = sinf(dragon_angle) * 26.0;
-      dragon_y = 76.0 + sinf(dragon_angle * 2.0f) * 6.0;
-      float yaw = (dragon_angle + 1.57f) * 57.2957795f;
+      if (dragon_charge_hit_cd > 0) dragon_charge_hit_cd--;
+      double nearest_d = 1e9;
+      PlayerData *nearest = find_nearest_end_player(dragon_x, dragon_y, dragon_z, &nearest_d);
+      int alive_crystals = features_end_crystals_alive();
 
+      // Crystal healing: +1 HP every 10 ticks when near an intact End Crystal (vanilla cadence)
+      if (dragon_phase != DRAGON_PHASE_DYING && dragon_hp < 200 && (server_ticks % 10 == 0) && alive_crystals > 0) {
+        for (int c = 0; c < MAX_END_CRYSTALS; c++) {
+          if (!crystal_alive[c]) continue;
+          double cx = (double)PILLAR_X[c] + 0.5;
+          double cy = (double)PILLAR_H[c] + 1.0;
+          double cz = (double)PILLAR_Z[c] + 0.5;
+          double dx = dragon_x - cx, dy = dragon_y - cy, dz = dragon_z - cz;
+          if (dx * dx + dy * dy + dz * dz <= 40.0 * 40.0) {
+            dragon_hp++;
+            if (dragon_hp > 200) dragon_hp = 200;
+            float ratio = (float)dragon_hp / 200.0f;
+            for (int i = 0; i < MAX_PLAYERS; i++) {
+              PlayerData *p = &player_data[i];
+              if (p->client_fd == -1 || (p->flags & 0x20) || !feat_client_in_play(p->client_fd) || p->dimension != DIMENSION_END) continue;
+              sc_bossBarHealth(p->client_fd, DRAGON_BOSS_UUID, ratio);
+            }
+            break;
+          }
+        }
+      }
+
+      // 7-phase Ender Dragon AI
+      if (dragon_phase == DRAGON_PHASE_DYING) {
+        dragon_y += 0.14;
+        dragon_yaw += 12.0f;
+        dragon_pitch = -10.0f;
+        if (dragon_phase_ticks % 10 == 0) {
+          broadcast_end_sound(S_GENERIC_EXPLODE, dragon_x, dragon_y, dragon_z, 3.0f, 1.0f);
+        }
+        if (--dragon_phase_ticks <= 0) {
+          finish_dragon_death();
+        }
+      } else {
+        if (dragon_phase != DRAGON_PHASE_PERCHING && (server_ticks % 28 == 0)) {
+          broadcast_end_sound(S_DRAGON_FLAP, dragon_x, dragon_y, dragon_z, 1.4f, 0.9f + (float)(fast_rand() % 20) * 0.01f);
+        }
+
+        switch (dragon_phase) {
+          case DRAGON_PHASE_CIRCLING: {
+            dragon_angle += 0.022f;
+            double rad = 36.0 + sinf(dragon_angle * 1.7f) * 5.0;
+            double tx = cosf(dragon_angle) * rad;
+            double tz = sinf(dragon_angle) * rad;
+            double ty = 84.0 + sinf(dragon_angle * 2.0f) * 5.0;
+            dragon_move_toward(tx, ty, tz, 0.72);
+            if (--dragon_phase_ticks <= 0) {
+              uint32_t roll = fast_rand() % 100;
+              uint32_t land_thresh = (uint32_t)(25 + (MAX_END_CRYSTALS - alive_crystals) * 4);
+              if (land_thresh > 65) land_thresh = 65;
+              if (nearest && roll < 32) {
+                dragon_phase = DRAGON_PHASE_STRAFING;
+                dragon_phase_ticks = 90;
+                dragon_target_fd = nearest->client_fd;
+              } else if (nearest && roll < 60) {
+                dragon_phase = DRAGON_PHASE_CHARGING;
+                dragon_phase_ticks = 80;
+                dragon_charge_tx = (double)nearest->x;
+                dragon_charge_ty = (double)nearest->y + 1.0;
+                dragon_charge_tz = (double)nearest->z;
+                broadcast_end_sound(S_DRAGON_GROWL, dragon_x, dragon_y, dragon_z, 3.0f, 1.0f);
+                const char msg[] = "\xC2\xA7""dThe Ender Dragon charges!";
+                sc_actionBar(nearest->client_fd, msg, (uint16_t)(sizeof(msg) - 1));
+              } else if (roll < 60 + land_thresh / 2) {
+                dragon_phase = DRAGON_PHASE_LANDING;
+                dragon_phase_ticks = 140;
+              } else {
+                dragon_phase_ticks = 120 + (int)(fast_rand() % 80);
+              }
+            }
+            break;
+          }
+          case DRAGON_PHASE_STRAFING: {
+            PlayerData *tgt = NULL;
+            if (dragon_target_fd != -1) getPlayerData(dragon_target_fd, &tgt);
+            if (!tgt || tgt->dimension != DIMENSION_END || tgt->health == 0) tgt = nearest;
+            if (tgt) {
+              double dx = (double)tgt->x - dragon_x;
+              double dz = (double)tgt->z - dragon_z;
+              double hdist = sqrt(dx * dx + dz * dz);
+              if (hdist > 26.0) {
+                dragon_move_toward((double)tgt->x, 86.0, (double)tgt->z, 0.72);
+              } else {
+                dragon_yaw = dragon_yaw_from_vel(dx, dz);
+                dragon_pitch = 10.0f;
+              }
+              if (dragon_phase_ticks == 50 || dragon_phase_ticks == 15) {
+                dragon_spawn_fireball(dragon_x, dragon_y - 1.0, dragon_z,
+                  (double)tgt->x + 0.5, (double)tgt->y + 0.5, (double)tgt->z + 0.5);
+              }
+            }
+            if (--dragon_phase_ticks <= 0) {
+              dragon_phase = DRAGON_PHASE_CIRCLING;
+              dragon_phase_ticks = 140 + (int)(fast_rand() % 80);
+            }
+            break;
+          }
+          case DRAGON_PHASE_CHARGING: {
+            double dist = dragon_move_toward(dragon_charge_tx, dragon_charge_ty, dragon_charge_tz, 1.05);
+            if (dragon_charge_hit_cd <= 0) {
+              for (int i = 0; i < MAX_PLAYERS; i++) {
+                PlayerData *p = &player_data[i];
+                if (p->client_fd == -1 || (p->flags & 0x20) || !feat_client_in_play(p->client_fd) || p->dimension != DIMENSION_END) continue;
+                double dx = (double)p->x - dragon_x;
+                double dy = (double)p->y - dragon_y;
+                double dz = (double)p->z - dragon_z;
+                if (dx * dx + dy * dy + dz * dz <= 4.5 * 4.5) {
+                  hurtEntity(p->client_fd, -1, D_generic, 8);
+                  double h = sqrt(dx * dx + dz * dz);
+                  if (h < 0.1) { dx = 1.0; dz = 0.0; h = 1.0; }
+                  sc_setEntityVelocity(p->client_fd, p->client_fd,
+                    (int16_t)((dx / h) * 1.15 * 8000.0),
+                    (int16_t)(0.55 * 8000.0),
+                    (int16_t)((dz / h) * 1.15 * 8000.0));
+                  broadcast_end_sound(S_DRAGON_GROWL, dragon_x, dragon_y, dragon_z, 2.5f, 1.1f);
+                  dragon_charge_hit_cd = 20;
+                  dragon_phase = DRAGON_PHASE_CIRCLING;
+                  dragon_phase_ticks = 120 + (int)(fast_rand() % 80);
+                  break;
+                }
+              }
+            }
+            if (dragon_phase == DRAGON_PHASE_CHARGING && (dist < 2.2 || --dragon_phase_ticks <= 0)) {
+              dragon_phase = DRAGON_PHASE_CIRCLING;
+              dragon_phase_ticks = 120 + (int)(fast_rand() % 80);
+            }
+            break;
+          }
+          case DRAGON_PHASE_LANDING: {
+            double dist = dragon_move_toward(0.5, 68.0, 0.5, 0.78);
+            if (dist < 2.5 || --dragon_phase_ticks <= 0) {
+              dragon_x = 0.5; dragon_y = 68.0; dragon_z = 0.5;
+              dragon_pitch = 0.0f;
+              dragon_phase = DRAGON_PHASE_PERCHING;
+              dragon_phase_ticks = 160;
+              dragon_perched_dmg = 0;
+              broadcast_end_sound(S_DRAGON_GROWL, dragon_x, dragon_y, dragon_z, 2.8f, 0.9f);
+            }
+            break;
+          }
+          case DRAGON_PHASE_PERCHING: {
+            dragon_x = 0.5; dragon_y = 68.0; dragon_z = 0.5;
+            dragon_pitch = 0.0f;
+            if (nearest) {
+              double dx = (double)nearest->x - dragon_x;
+              double dz = (double)nearest->z - dragon_z;
+              dragon_yaw = dragon_yaw_from_vel(dx, dz);
+              if ((dragon_phase_ticks % 40 == 0) && nearest_d <= 14.0) {
+                dragon_spawn_breath_cloud((double)nearest->x, (double)nearest->y, (double)nearest->z);
+                broadcast_end_sound(S_DRAGON_SHOOT, dragon_x, dragon_y + 1.0, dragon_z, 2.0f, 0.85f);
+              }
+            }
+            if (--dragon_phase_ticks <= 0 || dragon_perched_dmg >= 50) {
+              dragon_phase = DRAGON_PHASE_TAKEOFF;
+              dragon_phase_ticks = 90;
+              broadcast_end_sound(S_DRAGON_FLAP, dragon_x, dragon_y, dragon_z, 2.2f, 1.0f);
+            }
+            break;
+          }
+          case DRAGON_PHASE_TAKEOFF: {
+            double tx = cosf(dragon_angle) * 32.0;
+            double tz = sinf(dragon_angle) * 32.0;
+            dragon_move_toward(tx, 88.0, tz, 0.82);
+            if (dragon_y >= 85.0 || --dragon_phase_ticks <= 0) {
+              dragon_phase = DRAGON_PHASE_CIRCLING;
+              dragon_phase_ticks = 150 + (int)(fast_rand() % 80);
+            }
+            break;
+          }
+        }
+      }
+
+      // Tick Dragon Fireballs
+      for (int f = 0; f < MAX_DRAGON_FIREBALLS; f++) {
+        DragonFireball *fb = &dragon_fireballs[f];
+        if (!fb->active) continue;
+        fb->x += fb->vx;
+        fb->y += fb->vy;
+        fb->z += fb->vz;
+        fb->life--;
+        int hit = (fb->life <= 0 || fb->y < 40.0);
+        if (!hit && getBlockAt2((short)floor(fb->x), (int16_t)floor(fb->y), (short)floor(fb->z), DIMENSION_END) != B_air) {
+          hit = 1;
+        }
+        if (!hit) {
+          for (int i = 0; i < MAX_PLAYERS; i++) {
+            PlayerData *p = &player_data[i];
+            if (p->client_fd == -1 || (p->flags & 0x20) || !feat_client_in_play(p->client_fd) || p->dimension != DIMENSION_END) continue;
+            double dx = (double)p->x - fb->x;
+            double dy = ((double)p->y + 0.9) - fb->y;
+            double dz = (double)p->z - fb->z;
+            if (dx * dx + dy * dy + dz * dz <= 2.4 * 2.4) {
+              hurtEntity(p->client_fd, -1, D_generic, 6);
+              hit = 1;
+              break;
+            }
+          }
+        }
+        if (hit) {
+          fb->active = 0;
+          broadcast_remove_simple(DRAGON_FIREBALL_EID_BASE - f);
+          broadcast_end_sound(S_DRAGON_FB_EXPLODE, fb->x, fb->y, fb->z, 2.5f, 1.0f);
+          dragon_spawn_breath_cloud(fb->x, fb->y, fb->z);
+        } else if (server_ticks % 2 == 0) {
+          for (int i = 0; i < MAX_PLAYERS; i++) {
+            PlayerData *p = &player_data[i];
+            if (p->client_fd == -1 || (p->flags & 0x20) || !feat_client_in_play(p->client_fd) || p->dimension != DIMENSION_END) continue;
+            sc_teleportEntity(p->client_fd, DRAGON_FIREBALL_EID_BASE - f, fb->x, fb->y, fb->z, 0.0f, 0.0f);
+          }
+        }
+      }
+
+      // Tick Dragon's Breath clouds
+      for (int c = 0; c < MAX_BREATH_CLOUDS; c++) {
+        BreathCloud *bc = &breath_clouds[c];
+        if (!bc->active) continue;
+        if (--bc->life <= 0) {
+          bc->active = 0;
+          broadcast_remove_simple(BREATH_CLOUD_EID_BASE - c);
+          continue;
+        }
+        if (--bc->dmg_cd <= 0) {
+          bc->dmg_cd = 15;
+          for (int i = 0; i < MAX_PLAYERS; i++) {
+            PlayerData *p = &player_data[i];
+            if (p->client_fd == -1 || (p->flags & 0x20) || !feat_client_in_play(p->client_fd) || p->dimension != DIMENSION_END) continue;
+            double dx = (double)p->x - bc->x;
+            double dz = (double)p->z - bc->z;
+            double dy = fabs((double)p->y - bc->y);
+            if (dx * dx + dz * dz <= 3.5 * 3.5 && dy <= 3.0) {
+              hurtEntity(p->client_fd, -1, D_generic, 3);
+              const char msg[] = "\xC2\xA7""dDragon's Breath burns you!";
+              sc_actionBar(p->client_fd, msg, (uint16_t)(sizeof(msg) - 1));
+            }
+          }
+        }
+      }
+
+      // Sync dragon, boss bar, and End Crystals per client
       const char btitle[] = "Ender Dragon";
       for (int i = 0; i < MAX_PLAYERS; i++) {
         PlayerData *p = &player_data[i];
@@ -792,7 +1330,18 @@ void features_tick(void) {
             sc_bossBarRemove(p->client_fd, DRAGON_BOSS_UUID);
             dragon_spawned_for_client[i] = 0;
           }
+          memset(crystal_spawned[i], 0, sizeof(crystal_spawned[i]));
           continue;
+        }
+        for (int c = 0; c < MAX_END_CRYSTALS; c++) {
+          if (crystal_alive[c] && !crystal_spawned[i][c]) {
+            uint8_t cuuid[16];
+            make_indexed_uuid(cuuid, 0xEC, (uint8_t)c);
+            sc_spawnEntity(p->client_fd, END_CRYSTAL_EID_BASE - c, cuuid, E_END_CRYSTAL_ID,
+              (double)PILLAR_X[c] + 0.5, (double)PILLAR_H[c] + 1.0, (double)PILLAR_Z[c] + 0.5,
+              0, 0, 0, 0, 0);
+            crystal_spawned[i][c] = 1;
+          }
         }
         if (!dragon_spawned_for_client[i]) {
           sc_spawnEntity(p->client_fd, DRAGON_EID, DRAGON_ENTITY_UUID, E_ENDER_DRAGON_ID,
@@ -801,25 +1350,20 @@ void features_tick(void) {
             (float)dragon_hp / 200.0f, 5 /* purple */, 0, 0x05);
           dragon_spawned_for_client[i] = 1;
         } else if (server_ticks % 2 == 0) {
-          sc_teleportEntity(p->client_fd, DRAGON_EID, dragon_x, dragon_y, dragon_z, yaw, 0.0f);
-        }
-      }
-
-      if (--dragon_attack_cd <= 0) {
-        dragon_attack_cd = 90 + (int)(fast_rand() % 60);
-        for (int i = 0; i < MAX_PLAYERS; i++) {
-          PlayerData *p = &player_data[i];
-          if (p->client_fd == -1 || (p->flags & 0x20) || p->dimension != DIMENSION_END) continue;
-          double dx = (double)p->x - dragon_x;
-          double dz = (double)p->z - dragon_z;
-          if (dx * dx + dz * dz < 48.0 * 48.0) {
-            hurtEntity(p->client_fd, -1, D_generic, 4);
-            const char msg[] = "\xC2\xA7""dThe Ender Dragon swoops down!";
-            sc_actionBar(p->client_fd, msg, (uint16_t)(sizeof(msg) - 1));
-          }
+          sc_teleportEntity(p->client_fd, DRAGON_EID, dragon_x, dragon_y, dragon_z, dragon_yaw, dragon_pitch);
         }
       }
     }
+  } else {
+    // Clean up per-client End spawn flags when nobody is in the End
+    for (int i = 0; i < MAX_PLAYERS; i++) {
+      if (dragon_spawned_for_client[i] && player_data[i].client_fd != -1) {
+        sc_bossBarRemove(player_data[i].client_fd, DRAGON_BOSS_UUID);
+        dragon_spawned_for_client[i] = 0;
+      }
+      memset(crystal_spawned[i], 0, sizeof(crystal_spawned[i]));
+    }
+    clear_dragon_projectiles();
   }
 }
 
@@ -1254,8 +1798,35 @@ int features_handle_interact_entity(PlayerData *player, int entity_id) {
 }
 
 int features_handle_attack_entity(PlayerData *player, int entity_id, uint8_t damage) {
+  if (entity_id <= END_CRYSTAL_EID_BASE && entity_id > END_CRYSTAL_EID_BASE - MAX_END_CRYSTALS) {
+    int c = END_CRYSTAL_EID_BASE - entity_id;
+    if (crystal_alive[c]) {
+      crystal_alive[c] = 0;
+      for (int i = 0; i < MAX_PLAYERS; i++) crystal_spawned[i][c] = 0;
+      broadcast_remove_simple(entity_id);
+      double cx = (double)PILLAR_X[c] + 0.5;
+      double cy = (double)PILLAR_H[c] + 1.0;
+      double cz = (double)PILLAR_Z[c] + 0.5;
+      broadcast_end_sound(S_GENERIC_EXPLODE, cx, cy, cz, 4.0f, 1.0f);
+      if (player) {
+        char msg[80];
+        int mlen = snprintf(msg, sizeof(msg), "\xC2\xA7""dEnd Crystal destroyed! \xC2\xA7""f(%d/%d left)",
+          features_end_crystals_alive(), MAX_END_CRYSTALS);
+        sc_actionBar(player->client_fd, msg, (uint16_t)mlen);
+      }
+      if (dragon_alive && dragon_phase != DRAGON_PHASE_DYING) {
+        double dx = dragon_x - cx, dy = dragon_y - cy, dz = dragon_z - cz;
+        if (dx * dx + dy * dy + dz * dz <= 40.0 * 40.0) {
+          features_dragon_damage(player, 10);
+        }
+      }
+    }
+    return 1;
+  }
   if (entity_id == DRAGON_EID) {
-    features_dragon_damage(player, damage > 0 ? damage : 4);
+    if (dragon_phase != DRAGON_PHASE_DYING) {
+      features_dragon_damage(player, damage > 0 ? damage : 4);
+    }
     return 1;
   }
   if (entity_id <= ARMOR_STAND_EID_BASE && entity_id > ARMOR_STAND_EID_BASE - MAX_ARMOR_STANDS) {

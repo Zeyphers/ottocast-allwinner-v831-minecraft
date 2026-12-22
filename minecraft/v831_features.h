@@ -80,6 +80,8 @@ void features_dragon_spawn_if_needed(void);
 void features_dragon_damage(PlayerData *attacker, int damage);
 int features_dragon_is_alive(void);
 int features_dragon_hp(void);
+int features_end_crystals_alive(void);
+const char *features_dragon_phase_name(void);
 void features_dragon_reset(void);
 
 // Extra 1.21.8 clientbound packets (exact protocol 772 IDs)
