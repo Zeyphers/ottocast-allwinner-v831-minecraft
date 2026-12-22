@@ -472,7 +472,7 @@ index f50b181..2e18bbc 100644
  
    // Free player appearance data
 diff --git a/src/packets.c b/src/packets.c
-index 99b0e1b..c84e343 100644
+index 99b0e1b..5c7575d 100644
 --- a/src/packets.c
 +++ b/src/packets.c
 @@ -13,6 +13,8 @@
@@ -755,7 +755,38 @@ index 99b0e1b..c84e343 100644
    // Sending block updates for special blocks and torches.
    // Doors, trapdoors, stairs, chests, and furnaces need explicit state IDs
    // from the unified special block table, so we send precise per-block updates here.
-@@ -3262,6 +3305,11 @@ int sc_setHealth (int client_fd, uint8_t health, uint8_t food, uint16_t saturati
+@@ -1250,7 +1293,8 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z, uint8_t dimension
+       !is_fence_block(block_changes_snapshot[i].block) &&
+       !is_horizontal_facing_block(block_changes_snapshot[i].block) &&
+       !is_bed_block(block_changes_snapshot[i].block) &&
+-      block_changes_snapshot[i].block != B_nether_portal
++      block_changes_snapshot[i].block != B_nether_portal &&
++      block_changes_snapshot[i].block != B_end_portal_frame
+       #ifdef ALLOW_DOORS
+       && !isDoorBlock(block_changes_snapshot[i].block)
+       && !isTrapdoorBlock(block_changes_snapshot[i].block)
+@@ -1424,6 +1468,20 @@ int sc_chunkDataAndUpdateLight (int client_fd, int _x, int _z, uint8_t dimension
+       continue;
+     }
+ 
++    if (block_changes_snapshot[i].block == B_end_portal_frame) {
++      uint8_t f = (uint8_t)(special_block_get_state(
++        block_changes_snapshot[i].x,
++        block_changes_snapshot[i].y,
++        block_changes_snapshot[i].z,
++        block_changes_snapshot[i].dimension) & 3);
++      sc_blockUpdateState(client_fd,
++        block_changes_snapshot[i].x,
++        block_changes_snapshot[i].y,
++        block_changes_snapshot[i].z,
++        (uint16_t)(8195 + f));
++      continue;
++    }
++
+     sc_blockUpdate(client_fd, block_changes_snapshot[i].x, block_changes_snapshot[i].y, block_changes_snapshot[i].z, block_changes_snapshot[i].block);
+   }
+ 
+@@ -3262,6 +3320,11 @@ int sc_setHealth (int client_fd, uint8_t health, uint8_t food, uint16_t saturati
  
  // S->C Respawn
  int sc_respawn (int client_fd, uint8_t dimension) {
@@ -767,7 +798,7 @@ index 99b0e1b..c84e343 100644
  
    startPacket(client_fd, 0x4B);
  
-@@ -3318,6 +3366,8 @@ int cs_clientStatus (int client_fd) {
+@@ -3318,6 +3381,8 @@ int cs_clientStatus (int client_fd) {
  
  // S->C System Chat
  int sc_systemChat (int client_fd, char* message, uint16_t len) {
@@ -776,7 +807,7 @@ index 99b0e1b..c84e343 100644
  
    startPacket(client_fd, 0x72);
  
-@@ -3334,6 +3384,24 @@ int sc_systemChat (int client_fd, char* message, uint16_t len) {
+@@ -3334,6 +3399,24 @@ int sc_systemChat (int client_fd, char* message, uint16_t len) {
    return 0;
  }
  
@@ -801,7 +832,7 @@ index 99b0e1b..c84e343 100644
  // C->S Chat Message
  // Flag to differentiate Chat Message (0x08) from Chat Command (0x09) packets.
  // When set, cs_chat skips readStringN (data already in recv_buffer with ! prefix)
-@@ -3433,7 +3501,7 @@ int cs_chat (int client_fd) {
+@@ -3433,7 +3516,7 @@ int cs_chat (int client_fd) {
    if (!strncmp((char *)recv_buffer, "!creative", 9)) {
      // Creative mode commands
      if (!isCreativeModeEnabled()) {
@@ -810,7 +841,7 @@ index 99b0e1b..c84e343 100644
        goto cleanup;
      }
  
-@@ -3476,7 +3544,7 @@ int cs_chat (int client_fd) {
+@@ -3476,7 +3559,7 @@ int cs_chat (int client_fd) {
        if (item_id > 0) {
          handleCreativeItemClick(client_fd, item_id);
        } else {
@@ -819,7 +850,7 @@ index 99b0e1b..c84e343 100644
        }
      }
      goto cleanup;
-@@ -3890,6 +3958,108 @@ int cs_chat (int client_fd) {
+@@ -3890,6 +3973,108 @@ int cs_chat (int client_fd) {
      goto cleanup;
    }
  
@@ -928,7 +959,7 @@ index 99b0e1b..c84e343 100644
    // !portal - Build a Nether portal at the player's position
    if (!strncmp((char *)recv_buffer, "!portal", 7)) {
      short px = player->x;
-@@ -3925,7 +4095,7 @@ int cs_chat (int client_fd) {
+@@ -3925,7 +4110,7 @@ int cs_chat (int client_fd) {
          makeBlockChange(px + w + ox, py + h, pz + oz, B_nether_portal, dim);
        }
  
@@ -937,7 +968,7 @@ index 99b0e1b..c84e343 100644
      goto cleanup;
    }
  
-@@ -3976,7 +4146,7 @@ int cs_chat (int client_fd) {
+@@ -3976,7 +4161,7 @@ int cs_chat (int client_fd) {
      int ci_start = ci;
      while (recv_buffer[ci] != ' ' && recv_buffer[ci] != '\0' && ci < 224) ci++;
      if (ci <= ci_start) {
@@ -946,7 +977,7 @@ index 99b0e1b..c84e343 100644
        goto cleanup;
      }
      memcpy(coord_buf, recv_buffer + ci_start, ci - ci_start);
-@@ -3988,7 +4158,7 @@ int cs_chat (int client_fd) {
+@@ -3988,7 +4173,7 @@ int cs_chat (int client_fd) {
      ci_start = ci;
      while (recv_buffer[ci] != ' ' && recv_buffer[ci] != '\0' && ci < 224) ci++;
      if (ci <= ci_start) {
@@ -955,7 +986,7 @@ index 99b0e1b..c84e343 100644
        goto cleanup;
      }
      memcpy(coord_buf, recv_buffer + ci_start, ci - ci_start);
-@@ -4000,7 +4170,7 @@ int cs_chat (int client_fd) {
+@@ -4000,7 +4185,7 @@ int cs_chat (int client_fd) {
      ci_start = ci;
      while (recv_buffer[ci] != ' ' && recv_buffer[ci] != '\0' && ci < 224) ci++;
      if (ci <= ci_start) {
@@ -964,7 +995,7 @@ index 99b0e1b..c84e343 100644
        goto cleanup;
      }
      memcpy(coord_buf, recv_buffer + ci_start, ci - ci_start);
-@@ -4036,6 +4206,387 @@ int cs_chat (int client_fd) {
+@@ -4036,6 +4221,387 @@ int cs_chat (int client_fd) {
      goto cleanup;
    }
  
@@ -1352,7 +1383,7 @@ index 99b0e1b..c84e343 100644
    // !spawn - Teleport to world spawn
    if (!strncmp((char *)recv_buffer, "!spawn", 6) && isCommandBoundary(recv_buffer, 6)) {
      short sx = 8;
-@@ -4363,7 +4914,7 @@ int cs_chat (int client_fd) {
+@@ -4363,7 +4929,7 @@ int cs_chat (int client_fd) {
          sc_gameEvent(player_data[i].client_fd, 7, 0.0f);
          sc_gameEvent(player_data[i].client_fd, 8, 0.0f);
        }
@@ -1361,7 +1392,7 @@ index 99b0e1b..c84e343 100644
      } else if (!strncmp(arg, "rain", 4) && (arg[4] == '\0' || arg[4] == ' ')) {
        world_weather_clear = 0;
        world_rain_level = 1.0f;
-@@ -4384,7 +4935,7 @@ int cs_chat (int client_fd) {
+@@ -4384,7 +4950,7 @@ int cs_chat (int client_fd) {
            sc_gameEvent(player_data[i].client_fd, 8, 0.0f);
          }
        }
@@ -1370,7 +1401,7 @@ index 99b0e1b..c84e343 100644
      } else if (!strncmp(arg, "thunder", 7) && (arg[7] == '\0' || arg[7] == ' ')) {
        world_weather_clear = 0;
        world_rain_level = 1.0f;
-@@ -4407,7 +4958,7 @@ int cs_chat (int client_fd) {
+@@ -4407,7 +4973,7 @@ int cs_chat (int client_fd) {
            sc_gameEvent(player_data[i].client_fd, 8, 1.0f);
          }
        }
@@ -1379,7 +1410,7 @@ index 99b0e1b..c84e343 100644
      } else {
        const char usage[] = "§7Usage: !weather <clear|rain|thunder>";
        sc_systemChat(client_fd, (char *)usage, (uint16_t)sizeof(usage) - 1);
-@@ -6403,6 +6954,77 @@ found_furnace:
+@@ -6403,6 +6969,76 @@ found_furnace:
    return 1;
  }
  
@@ -1408,7 +1439,7 @@ index 99b0e1b..c84e343 100644
 +
 +  if (count == VARNUM_ERROR || item_id == VARNUM_ERROR) return 0;
 +  if (count < 0) count = 0;
-+  if (count > 64) count = 64;
++  if (count > 99) count = 99;
 +  if (item_id < 0 || item_id > 65535) return 0;
 +
 +  // Clicking outside the creative inventory window drops the item into the world.
@@ -1436,9 +1467,8 @@ index 99b0e1b..c84e343 100644
 +    player->inventory_damage[s] = 0;
 +    player->item_uid[s] = 0;
 +  } else {
-+    uint8_t max_stack = getItemStackSize((uint16_t)item_id);
-+    if (max_stack == 0) max_stack = 64;
-+    if (count > max_stack) count = max_stack;
++    // In creative mode, trust the client's stack count (up to protocol max 99)
++    // instead of shrinking via getItemStackSize().
 +    player->inventory_items[s] = (uint16_t)item_id;
 +    player->inventory_count[s] = (uint8_t)count;
 +    player->inventory_damage[s] = 0;
@@ -1458,7 +1488,7 @@ index 99b0e1b..c84e343 100644
  
    PlayerData *player;
 diff --git a/src/procedures.c b/src/procedures.c
-index cb60d2e..9ba831e 100644
+index cb60d2e..50fea1b 100644
 --- a/src/procedures.c
 +++ b/src/procedures.c
 @@ -12,6 +12,7 @@
@@ -1540,7 +1570,17 @@ index cb60d2e..9ba831e 100644
    // Update the client of these changes
    sc_entityEvent(player->client_fd, player->client_fd, 9);
    sc_setHealth(player->client_fd, player->health, player->hunger, player->saturation);
-@@ -4422,8 +4431,11 @@ void handlePlayerAction (PlayerData *player, int action, short x, short y, short
+@@ -4282,6 +4291,9 @@ void handlePlayerAction (PlayerData *player, int action, short x, short y, short
+     if (block == B_obsidian || block == B_nether_portal) {
+       clearNearbyNetherPortal(x, y, z, player->dimension);
+     }
++    if (block == B_end_portal_frame) {
++      special_block_clear(x, (uint8_t)y, z, player->dimension);
++    }
+     return;
+   }
+ 
+@@ -4422,8 +4434,11 @@ void handlePlayerAction (PlayerData *player, int action, short x, short y, short
    #endif
  
    if (item) {
@@ -1553,7 +1593,116 @@ index cb60d2e..9ba831e 100644
  
    // Ore/spawner XP drops (vanilla values; only when the block is harvestable).
    if (item || block == B_spawner) {
-@@ -6080,6 +6092,12 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+@@ -4465,7 +4480,7 @@ void handlePlayerAction (PlayerData *player, int action, short x, short y, short
+   if (is_stair_block(block) || block == B_furnace || block == B_ender_chest ||
+       is_fence_block(block) || is_horizontal_facing_block(block) ||
+       block == B_lantern || block == B_chest || block == B_barrel ||
+-      block == B_torch || is_trapdoor_block(block)) {
++      block == B_torch || is_trapdoor_block(block) || block == B_end_portal_frame) {
+     special_block_clear(x, y, z, player->dimension);
+   }
+ 
+@@ -4531,7 +4546,51 @@ static uint8_t canReplaceHeldItemWithOverflow(PlayerData *player, uint8_t count,
+   return canGivePlayerItem(player, replacement, 1);
+ }
+ 
++static inline void consumeHeldItem(uint8_t *count, uint16_t *item) {
++  if (getConfiguredGameMode() == 1) return;
++  if (*count > 0) *count -= 1;
++  if (*count == 0) *item = 0;
++}
++
++// End portal frame facing: 0=north, 1=south, 2=west, 3=east (faces toward the player,
++// matching vanilla and worldgen.c:getStrongholdPortalFrameBlock).
++static uint8_t endPortalFrameFacingFromPlayer(const PlayerData *player) {
++  if (player->yaw >= -32 && player->yaw < 32) return 0;      // looking South -> face North
++  if (player->yaw >= 32 && player->yaw < 96) return 3;       // looking West  -> face East
++  if (player->yaw >= 96 || player->yaw < -96) return 1;      // looking North -> face South
++  return 2;                                                  // looking East  -> face West
++}
++
++static void tryActivateEndPortal(short x, int16_t y, short z, uint8_t dim) {
++  for (int cx = x - 2; cx <= x + 2; cx++) {
++    for (int cz = z - 2; cz <= z + 2; cz++) {
++      uint8_t ok = 1;
++      for (int i = -1; i <= 1 && ok; i++) {
++        if (getBlockAt2(cx + i, y, cz - 2, dim) != B_end_portal_frame_eye_south) ok = 0;
++        if (getBlockAt2(cx + i, y, cz + 2, dim) != B_end_portal_frame_eye_north) ok = 0;
++        if (getBlockAt2(cx - 2, y, cz + i, dim) != B_end_portal_frame_eye_east)  ok = 0;
++        if (getBlockAt2(cx + 2, y, cz + i, dim) != B_end_portal_frame_eye_west)  ok = 0;
++      }
++      if (!ok) continue;
++      for (int dx = -1; dx <= 1; dx++) {
++        for (int dz = -1; dz <= 1; dz++) {
++          makeBlockChange((short)(cx + dx), y, (short)(cz + dz), B_end_portal, dim);
++        }
++      }
++      for (int j = 0; j < MAX_PLAYERS; j++) {
++        if (player_data[j].client_fd == -1 || (player_data[j].flags & 0x20)) continue;
++        if (player_data[j].dimension != dim) continue;
++        if (!isClientInPlay(player_data[j].client_fd)) continue;
++        sc_soundEffect(player_data[j].client_fd, 523, SOUND_CATEGORY_BLOCKS,
++          cx + 0.5, y + 0.5, cz + 0.5, 1.0f, 1.0f);
++      }
++      return;
++    }
++  }
++}
++
+ static void replaceHeldItemWithOverflow(PlayerData *player, uint8_t *count, uint16_t *item, uint16_t replacement) {
++  if (getConfiguredGameMode() == 1) return;
+   if (*count == 1) {
+     *item = replacement;
+     return;
+@@ -5786,8 +5845,7 @@ static uint8_t throwPlayerItemProjectile (PlayerData *player, uint8_t entity_typ
+     sc_entityAnimation(player_data[j].client_fd, player->client_fd, 0);
+   }
+ 
+-  *count -= 1;
+-  if (*count == 0) *item = 0;
++  consumeHeldItem(count, item);
+   sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, inventory_slot), *count, *item);
+   broadcastPlayerEquipment(player);
+   return 1;
+@@ -6054,6 +6112,27 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+     slot = 40;
+   }
+ 
++  // End portal frame: right-click with Eye of Ender to insert eye and activate portal.
++  if (face != 255 && target == B_end_portal_frame && *item == I_ender_eye && *count > 0) {
++    uint8_t facing = (uint8_t)(special_block_get_state(x, (uint8_t)y, z, player->dimension) & 3);
++    uint16_t filled_block = (uint16_t)(B_end_portal_frame_eye_north + facing);
++    special_block_clear(x, (uint8_t)y, z, player->dimension);
++    if (!makeBlockChange(x, y, z, filled_block, player->dimension)) {
++      for (int _j = 0; _j < MAX_PLAYERS; _j++) {
++        if (player_data[_j].client_fd == -1 || (player_data[_j].flags & 0x20)) continue;
++        if (player_data[_j].dimension != player->dimension) continue;
++        if (!isClientInPlay(player_data[_j].client_fd)) continue;
++        sc_soundEffect(player_data[_j].client_fd, 522, SOUND_CATEGORY_BLOCKS,
++          x + 0.5, y + 0.5, z + 0.5, 1.0f, 1.0f);
++      }
++      consumeHeldItem(count, item);
++      sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, slot), *count, *item);
++      broadcastPlayerEquipment(player);
++      tryActivateEndPortal(x, y, z, player->dimension);
++    }
++    return;
++  }
++
+   // Spawn eggs: spawn the mob on the targeted block face.
+   {
+     uint16_t egg_type = getSpawnEggMobType(*item);
+@@ -6065,8 +6144,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+       uint8_t profession = 0;
+       if (egg_type == E_VILLAGER) profession = (uint8_t)(fast_rand() % 13);
+       spawnMob((uint8_t)egg_type, sx, (uint8_t)sy, sz, health, player->dimension, profession);
+-      *count -= 1;
+-      if (*count == 0) *item = 0;
++      consumeHeldItem(count, item);
+       sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, slot), *count, *item);
+       broadcastPlayerEquipment(player);
+       return;
+@@ -6080,6 +6158,12 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
      return;
    }
  
@@ -1566,7 +1715,198 @@ index cb60d2e..9ba831e 100644
    // Check interaction with containers when not sneaking
    if (!(player->flags & 0x04) && face != 255) {
      if (target == B_crafting_table) {
-@@ -7390,6 +7408,8 @@ void spawnXpOrb (double x, double y, double z, uint8_t value, uint8_t dimension)
+@@ -6095,7 +6179,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+       uint32_t compost_chance = isCompostItem(*item);
+       if (compost_chance != 0) {
+         // Take away composted item
+-        if ((*count -= 1) == 0) *item = 0;
++        consumeHeldItem(count, item);
+         sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, player->hotbar), *count, *item);
+         // Test compost chance and give bone meal on success
+         if (fast_rand() < compost_chance) {
+@@ -6381,7 +6465,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+     if (isSaplingBlock(target)) {
+       // Consume the bone meal (yes, even before checks)
+       // Wasting bone meal on misplanted saplings is vanilla behavior
+-      if ((*count -= 1) == 0) *item = 0;
++      consumeHeldItem(count, item);
+       sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, player->hotbar), *count, *item);
+       if ( // Saplings can only grow when placed on these blocks
+         target_below == B_dirt ||
+@@ -6492,8 +6576,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+         );
+       }
+ 
+-      *count -= 1;
+-      if (*count == 0) *item = 0;
++      consumeHeldItem(count, item);
+       sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, player->hotbar), *count, *item);
+       broadcastPlayerEquipment(player);
+     }
+@@ -6503,8 +6586,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+   // Bottle of Enchantment: consume the bottle and grant XP
+   if (*item == I_experience_bottle && *count > 0) {
+     // Consume one bottle
+-    *count -= 1;
+-    if (*count == 0) *item = 0;
++    consumeHeldItem(count, item);
+     sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, slot), *count, *item);
+     broadcastPlayerEquipment(player);
+ 
+@@ -6556,8 +6638,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+     if (above_block == B_air || isReplaceableBlock(above_block)) {
+       if (makeBlockChange(above_x, above_y, above_z, B_wheat, player->dimension)) return;
+       special_block_set_state(above_x, above_y, above_z, player->dimension, B_wheat, 0);
+-      *count -= 1;
+-      if (*count == 0) *item = 0;
++      consumeHeldItem(count, item);
+       sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, player->hotbar), *count, *item);
+       broadcastPlayerEquipment(player);
+     }
+@@ -6609,8 +6690,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+     broadcastBedUpdate(foot_x, foot_y, foot_z, player->dimension, block);
+     broadcastBedUpdate(head_x, head_y, head_z, player->dimension, block);
+ 
+-    *count -= 1;
+-    if (*count == 0) *item = 0;
++    consumeHeldItem(count, item);
+     sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, slot), *count, *item);
+     broadcastPlayerEquipment(player);
+     return;
+@@ -6690,9 +6770,8 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+       }
+ 
+       // Decrease item amount in selected slot
+-      *count -= 1;
++      consumeHeldItem(count, item);
+       // Clear item id in slot if amount is zero
+-      if (*count == 0) *item = 0;
+ 
+       // Sync hotbar contents to player
+       sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, player->hotbar), *count, *item);
+@@ -6763,8 +6842,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+         sendTrapdoorUpdate(player_data[j].client_fd, x, y, z, block, 0, direction, half);
+       }
+ 
+-      *count -= 1;
+-      if (*count == 0) *item = 0;
++      consumeHeldItem(count, item);
+       sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, player->hotbar), *count, *item);
+       broadcastPlayerEquipment(player);
+       return;
+@@ -6869,8 +6947,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+       }
+ 
+       // Decrease item amount in selected slot
+-      *count -= 1;
+-      if (*count == 0) *item = 0;
++      consumeHeldItem(count, item);
+       sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, player->hotbar), *count, *item);
+       broadcastPlayerEquipment(player);
+       return;
+@@ -6927,8 +7004,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+       }
+ 
+       // Decrease item amount
+-      *count -= 1;
+-      if (*count == 0) *item = 0;
++      consumeHeldItem(count, item);
+       sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, player->hotbar), *count, *item);
+       broadcastPlayerEquipment(player);
+       return;
+@@ -6996,8 +7072,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+     }
+ 
+     // Decrease item amount
+-    *count -= 1;
+-    if (*count == 0) *item = 0;
++    consumeHeldItem(count, item);
+     sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, player->hotbar), *count, *item);
+     broadcastPlayerEquipment(player);
+     return;
+@@ -7040,8 +7115,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+       sc_blockUpdateState(player_data[j].client_fd, lx, ly, lz, state_id);
+     }
+ 
+-    *count -= 1;
+-    if (*count == 0) *item = 0;
++    consumeHeldItem(count, item);
+     sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, player->hotbar), *count, *item);
+     broadcastPlayerEquipment(player);
+     return;
+@@ -7090,8 +7164,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+         sc_blockUpdateState(player_data[_j].client_fd, _rx, _ry, _rz, _fsid);
+       }
+     }
+-    *count -= 1;
+-    if (*count == 0) *item = 0;
++    consumeHeldItem(count, item);
+     sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, player->hotbar), *count, *item);
+     broadcastPlayerEquipment(player);
+     return;
+@@ -7148,8 +7221,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+     }
+ 
+     // Decrease item amount
+-    *count -= 1;
+-    if (*count == 0) *item = 0;
++    consumeHeldItem(count, item);
+     sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, player->hotbar), *count, *item);
+     broadcastPlayerEquipment(player);
+     return;
+@@ -7173,8 +7245,7 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+       sc_blockUpdateState(player_data[j].client_fd, sx, sy, sz, sid);
+     }
+ 
+-    *count -= 1;
+-    if (*count == 0) *item = 0;
++    consumeHeldItem(count, item);
+     sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, player->hotbar), *count, *item);
+     broadcastPlayerEquipment(player);
+     return;
+@@ -7206,6 +7277,17 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+   ) {
+     // Apply server-side block change
+     if (makeBlockChange(x, y, z, block, player->dimension)) return;
++    if (block == B_end_portal_frame) {
++      uint8_t facing = endPortalFrameFacingFromPlayer(player);
++      special_block_set_state(x, (uint8_t)y, z, player->dimension, B_end_portal_frame, facing);
++      uint16_t sid = (uint16_t)(8195 + facing);
++      for (int _j = 0; _j < MAX_PLAYERS; _j++) {
++        if (player_data[_j].client_fd == -1 || (player_data[_j].flags & 0x20)) continue;
++        if (player_data[_j].dimension != player->dimension) continue;
++        if (!isClientInPlay(player_data[_j].client_fd)) continue;
++        sc_blockUpdateState(player_data[_j].client_fd, x, y, z, sid);
++      }
++    }
+     // Instant tree growth for saplings
+     if (isSaplingBlock(block)) {
+     uint16_t target_below = getBlockAt2(x, y - 1, z, player->dimension);
+@@ -7217,10 +7299,8 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+         placeSaplingStructure(x, y, z, block);
+       }
+     }
+-    // Decrease item amount in selected slot
+-    *count -= 1;
+-    // Clear item id in slot if amount is zero
+-    if (*count == 0) *item = 0;
++    // Decrease item amount in selected slot (unlimited in creative mode)
++    consumeHeldItem(count, item);
+     // Calculate fluid flow
+     #ifdef DO_FLUID_FLOW
+     if (config.do_fluid_flow) {
+@@ -7233,8 +7313,8 @@ void handlePlayerUseItem (PlayerData *player, short x, short y, short z, uint8_t
+     #endif
+   }
+ 
+-  // Sync hotbar contents to player
+-  sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, player->hotbar), *count, *item);
++  // Sync active hand slot contents to player
++  sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, slot), *count, *item);
+   broadcastPlayerEquipment(player);
+ 
+ }
+@@ -7390,6 +7470,8 @@ void spawnXpOrb (double x, double y, double z, uint8_t value, uint8_t dimension)
      // Broadcast the orb to all players in the same dimension
      for (int j = 0; j < MAX_PLAYERS; j++) {
        if (player_data[j].client_fd == -1) continue;
@@ -1575,7 +1915,7 @@ index cb60d2e..9ba831e 100644
        if (player_data[j].dimension != dimension) continue;
        sc_spawnEntity(
          player_data[j].client_fd,
-@@ -7451,6 +7471,8 @@ void spawnItemEntity (double x, double y, double z, uint16_t item, uint8_t count
+@@ -7451,6 +7533,8 @@ void spawnItemEntity (double x, double y, double z, uint16_t item, uint8_t count
      if (spawn_dist_sq < 4096.0) spawn_dist_sq = 4096.0; // minimum 64 blocks
      for (int j = 0; j < MAX_PLAYERS; j++) {
        if (player_data[j].client_fd == -1) continue;
@@ -1584,7 +1924,7 @@ index cb60d2e..9ba831e 100644
        if (player_data[j].dimension != dimension) continue;
        double dx = player_data[j].x - x;
        double dz = player_data[j].z - z;
-@@ -7696,8 +7718,8 @@ void tickItemEntities (void) {
+@@ -7696,8 +7780,8 @@ void tickItemEntities (void) {
      }
      #endif
  
@@ -1595,7 +1935,7 @@ index cb60d2e..9ba831e 100644
  
      // Check for nearby players to pick up
      for (int j = 0; j < MAX_PLAYERS; j++) {
-@@ -8217,14 +8239,16 @@ static void spawnMobsAroundPlayer (PlayerData *player) {
+@@ -8217,14 +8301,16 @@ static void spawnMobsAroundPlayer (PlayerData *player) {
    if (spawn_range > loaded_range) spawn_range = loaded_range;
    int min_dist = config.mob_spawn_min_distance;
  
@@ -1618,7 +1958,7 @@ index cb60d2e..9ba831e 100644
      spawnFishInWater(player);
    }
  
-@@ -8273,7 +8297,7 @@ static void spawnMobsAroundPlayer (PlayerData *player) {
+@@ -8273,7 +8359,7 @@ static void spawnMobsAroundPlayer (PlayerData *player) {
      return;
    }
  
@@ -1627,7 +1967,7 @@ index cb60d2e..9ba831e 100644
  
    // Passive mob types: Chicken(25), Cow(28), Pig(95), Sheep(106), Rabbit, Fox, Wolf
    static const uint8_t passive_types[] = { 25, 28, 95, 106, E_RABBIT, E_RABBIT, E_FOX, E_WOLF };
-@@ -8762,6 +8786,8 @@ void interactEntity (int entity_id, int interactor_id) {
+@@ -8762,6 +8848,8 @@ void interactEntity (int entity_id, int interactor_id) {
    PlayerData *player;
    if (getPlayerData(interactor_id, &player)) return;
  
@@ -1636,7 +1976,27 @@ index cb60d2e..9ba831e 100644
    int mob_index = -entity_id - 2;
    if (mob_index < 0 || mob_index >= MAX_MOBS) return;
    MobData *mob = &mob_data[mob_index];
-@@ -8919,9 +8945,20 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
+@@ -8831,12 +8919,14 @@ void interactEntity (int entity_id, int interactor_id) {
+ 
+       // Piglins trade gold ingots for random items (same as villagers)
+       if (player->inventory_items[player->hotbar] == I_gold_ingot) {
+-        // Take the gold ingot
+-        player->inventory_count[player->hotbar]--;
+-        if (player->inventory_count[player->hotbar] == 0) {
+-          player->inventory_items[player->hotbar] = 0;
++        // Take the gold ingot (unlimited in creative mode)
++        if (getConfiguredGameMode() != 1) {
++          player->inventory_count[player->hotbar]--;
++          if (player->inventory_count[player->hotbar] == 0) {
++            player->inventory_items[player->hotbar] = 0;
++          }
++          syncHeldItem(player, player->inventory_count[player->hotbar], player->inventory_items[player->hotbar]);
+         }
+-        syncHeldItem(player, player->inventory_count[player->hotbar], player->inventory_items[player->hotbar]);
+ 
+         // Give a random creative item (same as villagers)
+         uint16_t random_item = getRandomCreativeItem();
+@@ -8919,9 +9009,20 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
  
      // Vanilla damage formula: damage = baseDamage * (0.2 + charge^2 * 0.8)
      float damage_f = (float)base_damage * (0.2f + charge * charge * 0.8f);
@@ -1657,7 +2017,7 @@ index cb60d2e..9ba831e 100644
      // ---- Critical Hit ----
      // A critical hit occurs when a player attacks while falling:
      // - Player is below their last grounded Y (falling at least 1 block)
-@@ -9054,9 +9091,33 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
+@@ -9054,9 +9155,33 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
        }
      }
  
@@ -1691,7 +2051,7 @@ index cb60d2e..9ba831e 100644
        dropPlayerInventoryOnDeath(player);
        player->health = 0;
        entity_died = true;
-@@ -9138,6 +9199,7 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
+@@ -9138,6 +9263,7 @@ void hurtEntity (int entity_id, int attacker_id, uint8_t damage_type, uint8_t da
          uint16_t item = player->inventory_items[slot];
          uint16_t max_damage = getItemMaxDamage(item);
          if (max_damage == 0 || player->inventory_count[slot] == 0) continue;
@@ -1699,7 +2059,7 @@ index cb60d2e..9ba831e 100644
          uint32_t new_damage = (uint32_t)player->inventory_damage[slot] + 1;
          if (new_damage >= max_damage) {
            player->inventory_items[slot] = 0;
-@@ -9487,8 +9549,8 @@ void handleServerTick (int64_t time_since_last_tick) {
+@@ -9487,8 +9613,8 @@ void handleServerTick (int64_t time_since_last_tick) {
    // Get thread pool for parallel operations
    ThreadPool* pool = get_global_thread_pool();
  
@@ -1710,7 +2070,7 @@ index cb60d2e..9ba831e 100644
      handlePlayerUpdatesParallel(time_since_last_tick, pool);
    } else {
      // Fallback to sequential processing
-@@ -9608,6 +9670,66 @@ void handleServerTick (int64_t time_since_last_tick) {
+@@ -9608,6 +9734,66 @@ void handleServerTick (int64_t time_since_last_tick) {
      }
    }
  
@@ -1777,7 +2137,7 @@ index cb60d2e..9ba831e 100644
    // Weather progression - every ~2 seconds (40 ticks)
    if (config.do_weather_cycle && server_ticks % 40 == 0) {
      uint8_t weather_changed = 0;
-@@ -9704,8 +9826,9 @@ void handleServerTick (int64_t time_since_last_tick) {
+@@ -9704,8 +9890,9 @@ void handleServerTick (int64_t time_since_last_tick) {
    }
    #endif
  
@@ -1789,7 +2149,7 @@ index cb60d2e..9ba831e 100644
      for (int i = 0; i < MAX_PLAYERS; i++) {
        PlayerData *player = &player_data[i];
        if (player->client_fd == -1) continue;
-@@ -9817,6 +9940,8 @@ void handleServerTick (int64_t time_since_last_tick) {
+@@ -9817,6 +10004,8 @@ void handleServerTick (int64_t time_since_last_tick) {
        mob_data[i].type = 0;
        for (int j = 0; j < MAX_PLAYERS; j ++) {
          if (player_data[j].client_fd == -1) continue;
@@ -1798,7 +2158,7 @@ index cb60d2e..9ba831e 100644
          // Spawn death smoke particles
          sc_entityEvent(player_data[j].client_fd, entity_id, 60);
          // Remove the entity from the client
-@@ -11139,6 +11264,9 @@ void handleServerTick (int64_t time_since_last_tick) {
+@@ -11139,6 +11328,9 @@ void handleServerTick (int64_t time_since_last_tick) {
    // Tick item entities - check for pickups and despawn
    tickItemEntities();
  
@@ -1808,7 +2168,7 @@ index cb60d2e..9ba831e 100644
    // Spawn friendly mobs around players at configurable interval
    if (config.mob_spawn_enabled && config.mob_spawn_interval > 0 &&
        server_ticks % (uint32_t)config.mob_spawn_interval == 0) {
-@@ -11293,6 +11421,7 @@ static void updatePlayerStateTask(void* arg) {
+@@ -11293,6 +11485,7 @@ static void updatePlayerStateTask(void* arg) {
          case I_potato: food = 1; saturation = 300; break;
          case I_poisonous_potato: food = 2; saturation = 600; break;
          case I_golden_carrot: food = 6; saturation = 7200; break;

@@ -852,11 +852,13 @@ static int brew_ingredient_to_effect(uint16_t item, uint8_t *eff, uint8_t *amp, 
 int features_handle_use_item(PlayerData *player, short x, short y, short z, uint8_t face, uint16_t target, uint16_t *item, uint8_t *count, uint8_t slot) {
   int pi = player_idx(player);
 
-  // 1. Milk Bucket: clear all effects, return empty bucket
+  // 1. Milk Bucket: clear all effects, return empty bucket (keep milk bucket in creative)
   if (*count > 0 && *item == I_milk_bucket && (face == 255 || !(target == B_cauldron))) {
     features_on_milk_bucket(player);
-    *item = I_bucket;
-    *count = 1;
+    if (getConfiguredGameMode() != 1) {
+      *item = I_bucket;
+      *count = 1;
+    }
     sc_setContainerSlot(player->client_fd, 0, serverSlotToClientSlot(0, slot), *count, *item);
     broadcastPlayerEquipment(player);
     return 1;
