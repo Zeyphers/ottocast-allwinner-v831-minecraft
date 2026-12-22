@@ -12,7 +12,8 @@ Turning a stock **Ottocast wireless CarPlay dongle** (Allwinner **V831** / `sun8
 | SoC | Allwinner V831 (`sun8iw19p1`, ARMv7 Cortex-A7, single core, 816 MHz) |
 | ISA / FPU | ARMv7-A, NEON, `vfpv4`, `idiva`/`idivt`, `vfpd32` |
 | RAM | 64 MB DDR2 (`60,728 KB` / ~59.3 MB usable, no swap) |
-| Flash | 16 MB SPI-NOR (`16,777,216 B`) |
+| Flash | 16 MB SPI-NOR — Winbond `25Q128JV` (`16,777,216 B`) |
+| PCB Revision | `CP*76-V2.0` (`2021-12-18`) |
 | OS | Tina Linux (`Linux 4.9.118 #248 PREEMPT armv7l`) |
 | USB | USB-C gadget exposing `ffs.adb` + `acm.usb0` |
 
@@ -36,7 +37,7 @@ In order across the 3 holes (**from the PCB photo**):
 
 ![Ottocast PCB DEBUG UART holes: GND, 16, 17](assets/pcb_uart.jpg)
 
-> **Note:** Add your PCB photo as `assets/pcb_uart.jpg` (holes labeled `GND`, `16`, `17`).
+*(Unannotated photo: [`assets/pcb_uart_raw.jpg`](assets/pcb_uart_raw.jpg).)*
 
 ### Finding GND / TX / RX
 
